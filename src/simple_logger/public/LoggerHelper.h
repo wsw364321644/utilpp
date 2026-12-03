@@ -8,6 +8,7 @@
 
 struct BaseLoggerInfo_t{
     virtual ~BaseLoggerInfo_t() {}
+    spdlog::level::level_enum SinkLevel{ spdlog::level::trace };
 };
 struct StdoutLoggerInfo_t: BaseLoggerInfo_t {
 };
@@ -15,13 +16,9 @@ struct MSVCLoggerInfo_t : BaseLoggerInfo_t {
 };
 
 struct FileLoggerInfo_t : BaseLoggerInfo_t {
-    FileLoggerInfo_t() {}
-    FileLoggerInfo_t(std::string str) :FilePath(str) {}
     std::string FilePath;
 };
 struct RotatingLoggerInfo_t:FileLoggerInfo_t {
-    RotatingLoggerInfo_t() {}
-    RotatingLoggerInfo_t(std::string str) :FileLoggerInfo_t(str ) {}
     int FileSize{ 1024 * 1024 * 5 };
     int FileNum{1};
     bool RotateOnOpen{ false };

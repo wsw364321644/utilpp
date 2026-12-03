@@ -1,4 +1,6 @@
 #include "LoggerHelper.h"
+#include <PathBuf.h>
+#include <FunctionExitHelper.h>
 
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/sinks/msvc_sink.h>
@@ -47,15 +49,21 @@ std::shared_ptr<FLoggerWrapper> InternalCreateAsyncLogger(const LoggerSetting_t&
     }
     std::vector<spdlog::sink_ptr> sinks;
     for (auto& pinfo : setting.Infos) {
+        auto& ptr=sinks.emplace_back();
+        FunctionExitHelper_t guard(
+            [&pinfo, &ptr]() {
+                ptr->set_level(pinfo->SinkLevel);
+            }
+        );
         auto pStdoutLoggerInfo= std::dynamic_pointer_cast<StdoutLoggerInfo_t>(pinfo);
         if (pStdoutLoggerInfo) {
-            sinks.push_back(std::make_shared<spdlog::sinks::stdout_color_sink_mt>());
+            ptr=std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
             continue;
         }
         #if defined(_WIN32)
         auto pMSVCLoggerInfo = std::dynamic_pointer_cast<MSVCLoggerInfo_t>(pinfo);
         if (pMSVCLoggerInfo) {
-            sinks.push_back(std::make_shared<spdlog::sinks::msvc_sink_mt>());
+            ptr=std::make_shared<spdlog::sinks::msvc_sink_mt>();
             continue;
         }
         #endif
@@ -67,14 +75,15 @@ std::shared_ptr<FLoggerWrapper> InternalCreateAsyncLogger(const LoggerSetting_t&
             }
             auto pSamePathSink=GetSamePathSink(std::filesystem::path(pRotatingLoggerInfo->FilePath));
             if (pSamePathSink) {
-                sinks.push_back(pSamePathSink);
+                ptr=pSamePathSink;
             }
             else {
-                sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                    pRotatingLoggerInfo->FilePath, pRotatingLoggerInfo->FileSize, pRotatingLoggerInfo->FileNum, pRotatingLoggerInfo->RotateOnOpen));
+                ptr=std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                    pRotatingLoggerInfo->FilePath, pRotatingLoggerInfo->FileSize, pRotatingLoggerInfo->FileNum, pRotatingLoggerInfo->RotateOnOpen);
             }
             continue;
         }
+        assert(0);
     }
 
     logger = std::make_shared<spdlog::async_logger>(setting.Name, sinks.begin(), sinks.end(),
@@ -89,17 +98,35 @@ std::shared_ptr<FLoggerWrapper> InternalCreateAsyncLogger(const LoggerSetting_t&
 }
 
 std::shared_ptr<FLoggerWrapper> CreateDefaultFileLogger(std::string name) {
-    size_t size{ 0 };
-    util_exe_wpath(nullptr, &size);
-    auto pathstr = new wchar_t[++size];
-    util_exe_wpath(pathstr, &size);
-    std::filesystem::path path(pathstr);
-    delete[] pathstr;
-    auto stru8=path.stem().u8string();
-    stru8.append(u8".log");
+    size_t size{ PATH_MAX };
+    auto& pathBuf = *FPathBuf::GetThreadSingleton();
+    auto bres=util_exe_wpath(pathBuf.GetBufInternalW(), &size);
+    if (!bres) {
+        return nullptr;
+    }
+    pathBuf.UpdatePathLenW(size);
+    std::filesystem::path path(pathBuf.GetViewW());
+    path = path.replace_extension(u8".log");
 
-    std::string str(stru8.cbegin(), stru8.cend());
-    auto pWrapper = InternalCreateAsyncLogger({ name, {std::make_shared<RotatingLoggerInfo_t>(str),std::make_shared<MSVCLoggerInfo_t>(),std::make_shared<StdoutLoggerInfo_t>()} });
+
+    LoggerSetting_t LoggerSetting;
+    {
+        auto pinfo = std::make_shared < StdoutLoggerInfo_t>();
+        LoggerSetting.Infos.emplace_back(pinfo);
+    }
+    {
+        auto pinfo = std::make_shared < MSVCLoggerInfo_t>();
+        LoggerSetting.Infos.emplace_back(pinfo);
+    }
+    {
+        auto pinfo = std::make_shared < RotatingLoggerInfo_t>();
+        pinfo->SinkLevel = spdlog::level::level_enum::warn;
+        pinfo->FilePath = ConvertU8ViewToString(path.u8string());
+        LoggerSetting.Infos.emplace_back(pinfo);
+    }
+    auto logger = CreateAsyncLogger(LoggerSetting);
+
+    auto pWrapper = InternalCreateAsyncLogger(LoggerSetting);
     if (name.empty()) {
         spdlog::set_default_logger(pWrapper->Logger);
     }
