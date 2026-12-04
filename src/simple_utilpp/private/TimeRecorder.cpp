@@ -1,15 +1,18 @@
 #include "TimeRecorder.h"
 
+#include <thread>
 
 FTimeRecorder::FTimeRecorder()
 {
     CurTickTime = std::chrono::steady_clock::now();
     StartTime = CurTickTime;
 }
-void FTimeRecorder::Tick()
+
+std::chrono::steady_clock::duration FTimeRecorder::Tick()
 {
     LastTickTime = CurTickTime;
     CurTickTime = std::chrono::steady_clock::now();
+    return CurTickTime - LastTickTime;
 }
 
 void FTimeRecorder::Reset()
@@ -19,7 +22,7 @@ void FTimeRecorder::Reset()
 
 float FTimeRecorder::GetDeltaSec() const
 {
-    return ((float)std::chrono::duration_cast<std::chrono::nanoseconds>(CurTickTime - LastTickTime).count()) / std::chrono::nanoseconds::period::den;
+    return std::chrono::duration<float>(CurTickTime - LastTickTime).count();
 }
 
 FDelayRecorder::FDelayRecorder()
@@ -28,22 +31,27 @@ FDelayRecorder::FDelayRecorder()
 
 void FDelayRecorder::Tick()
 {
-    if (Delay.count() <= DelayCount.count())
-        return;
-    std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
-    auto tickDur = std::chrono::duration_cast<std::chrono::milliseconds>(now - LastTickTime);
-    auto fTickDur=tickDur.count() / 1000.0f;
-    Tick(fTickDur);
-    LastTickTime = now;
+    const auto Now = std::chrono::steady_clock::now();
+    const auto Delta = Now - LastTickTime;
+    LastTickTime = Now;
+
+    Tick(std::chrono::duration<float>(Delta).count());
 }
 
 void FDelayRecorder::Tick(float delta)
 {
-    if (Delay.count() <= DelayCount.count())
-        return;
-    DelayCount += std::chrono::milliseconds(int(delta * 1000));
-    if (Delay.count() <= DelayCount.count()) {
-        if (DelayEndDelegate) {
+    const auto DelayNs = std::chrono::duration_cast<std::chrono::nanoseconds>(Delay);
+    if (Elapsed >= DelayNs)
+    {
+        return;                     // already fired
+    }
+
+    Elapsed += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<float>(delta));
+
+    if (Elapsed >= DelayNs)
+    {
+        if (DelayEndDelegate)
+        {
             DelayEndDelegate();
         }
     }
@@ -53,15 +61,17 @@ void FDelayRecorder::SetDelay(std::chrono::milliseconds duration, FDelayEndDeleg
 {
     DelayEndDelegate = std::move(delegate);
     Delay = duration;
-    LastTickTime= std::chrono::steady_clock::now();
+    Elapsed = std::chrono::nanoseconds{ 0 };
+    LastTickTime = std::chrono::steady_clock::now();
 }
 
-std::chrono::milliseconds FDelayRecorder::GetDelay()
+std::chrono::milliseconds FDelayRecorder::GetDelay() const
 {
-    return Delay - DelayCount;
+    const auto Remaining = Delay - std::chrono::duration_cast<std::chrono::milliseconds>(Elapsed);
+    return Remaining.count() > 0 ? Remaining : std::chrono::milliseconds{ 0 };
 }
 
-std::chrono::milliseconds FDelayRecorder::GetDelayConfig()
+std::chrono::milliseconds FDelayRecorder::GetDelayConfig() const
 {
     return Delay;
 }
@@ -69,5 +79,46 @@ std::chrono::milliseconds FDelayRecorder::GetDelayConfig()
 void FDelayRecorder::Clear()
 {
     DelayEndDelegate = nullptr;
-    Delay = DelayCount = std::chrono::milliseconds(0);
+    Delay = std::chrono::milliseconds{ 0 };
+    Elapsed = std::chrono::nanoseconds{ 0 };
+}
+
+FRateLimiter::FRateLimiter(std::chrono::steady_clock::duration Period)
+    : TickPeriod(Period)
+    , NextTime(std::chrono::steady_clock::now() + Period)
+{
+}
+
+float FRateLimiter::Tick() noexcept
+{
+    return std::chrono::duration<float>(Recorder.Tick()).count();
+}
+
+std::chrono::steady_clock::time_point FRateLimiter::NextTick() noexcept
+{
+    const auto Now = std::chrono::steady_clock::now();
+    if (NextTime <= Now)
+    {
+        NextTime = Now;             // late: restart the schedule from now
+    }
+
+    const auto Deadline = NextTime;
+    NextTime += TickPeriod;
+    return Deadline;
+}
+
+void FRateLimiter::Wait() noexcept
+{
+    const auto Deadline = NextTick();
+    const auto Now = std::chrono::steady_clock::now();
+    if (Deadline > Now)
+    {
+        std::this_thread::sleep_until(Deadline);
+    }
+}
+
+void FRateLimiter::SetPeriod(std::chrono::steady_clock::duration Period) noexcept
+{
+    TickPeriod = Period;
+    NextTime = std::chrono::steady_clock::now() + Period;
 }

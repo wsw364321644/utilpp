@@ -3,26 +3,13 @@ include(FetchContent)
 
 set(VERSION "0.0.1")
 project(UTILPP VERSION ${VERSION})
-if(MSVC AND NOT DEFINED CMAKE_ASM_COMPILER)
-	get_filename_component(_utilpp_msvc_bin "${CMAKE_C_COMPILER}" DIRECTORY)
-	find_program(_utilpp_ml
-		NAMES
-		ml64.exe
-		ml.exe
-		HINTS
-		"${_utilpp_msvc_bin}"
-		NO_DEFAULT_PATH
-	)
-	if(_utilpp_ml)
-		set(CMAKE_ASM_COMPILER "${_utilpp_ml}" CACHE FILEPATH "ASM compiler")
-	endif()
-	unset(_utilpp_msvc_bin)
-	unset(_utilpp_ml)
-endif()
-
 include(GNUInstallDirs)
-enable_language(C CXX ASM)
-
+enable_language(C CXX)
+if(WIN32 AND MSVC)
+    enable_language(ASM_MASM)
+else()
+    enable_language(ASM)
+endif()
 set(CMAKE_DEBUG_POSTFIX d)
 
 option(UTILPP_STATIC_CRT "determine build STATIC CRT Build ." OFF)
@@ -88,6 +75,7 @@ if(UTILPP_ENABLE_CPUID)
 	ImportProject(cpuid ${STATIC_CRT} STATIC ${SSH} TAG v0.8.0)
 endif()
 
+ImportProject(stdexec ${SSH} TAG origin/main)
 ImportProject(RapidJSON ${SSH} TAG origin/master)
 ImportProject(simdjson ${STATIC_CRT} ${SSH} TAG v4.2.4)
 # ImportProject(mimalloc ${STATIC_CRT} STATIC ${SSH} TAG v3.4.1)
