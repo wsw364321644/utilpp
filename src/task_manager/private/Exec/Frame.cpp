@@ -52,6 +52,20 @@ namespace utilpp
     // any thread post a closure into a lock-free queue; the advancing thread
     // runs them. No lock on the table, and no per-frame copy.
     // -------------------------------------------------------------------------
+    // Runs on the thread that owns Callbacks (the advancing thread), after any
+    // change to the table. Publishing the exact number here is what keeps the
+    // registration-time increments from drifting: a count that is too high costs
+    // one empty tick, one that is too low would park a frame that has work.
+    void Frame::RefreshEnabledCount() noexcept
+    {
+        int Enabled = 0;
+        for (const CallbackEntry& E : Callbacks)
+        {
+            Enabled += E.Enabled ? 1 : 0;
+        }
+        EnabledCallbackCount.store(Enabled, std::memory_order_relaxed);
+    }
+
     std::uint64_t Frame::AddCallback(CallbackFn Fn)
     {
         if (!Fn)
@@ -66,8 +80,14 @@ namespace utilpp
         // The closure captures the callable by move: it is move-only.
         PendingCallbacks.enqueue([this, Id, Fn = std::move(Fn)]() mutable {
             Callbacks.push_back(CallbackEntry{ Id, std::move(Fn), true });
-            EnabledCallbackCount.fetch_add(1, std::memory_order_relaxed);
         });
+
+        // Counted here, not in the closure: the driver only advances a frame
+        // when HasWork() is true, and the closure runs on the advancing thread.
+        // Waiting for it to publish the count would keep an idle frame idle
+        // forever. The advancing thread recomputes the exact number afterwards,
+        // so a stale-high value costs at most one empty tick.
+        EnabledCallbackCount.fetch_add(1, std::memory_order_relaxed);
         return Id;
     }
 
@@ -81,15 +101,11 @@ namespace utilpp
         PendingCallbacks.enqueue([this, Id]() {
             const auto It = std::find_if(Callbacks.begin(), Callbacks.end(),
                                          [Id](const CallbackEntry& E) { return E.Id == Id; });
-            if (It == Callbacks.end())
+            if (It != Callbacks.end())
             {
-                return;
+                Callbacks.erase(It);
             }
-            if (It->Enabled)
-            {
-                EnabledCallbackCount.fetch_sub(1, std::memory_order_relaxed);
-            }
-            Callbacks.erase(It);
+            RefreshEnabledCount();
         });
     }
 
@@ -105,14 +121,11 @@ namespace utilpp
             {
                 if (E.Id == Id)
                 {
-                    if (E.Enabled != Enabled)
-                    {
-                        E.Enabled = Enabled;
-                        EnabledCallbackCount.fetch_add(Enabled ? 1 : -1, std::memory_order_relaxed);
-                    }
+                    E.Enabled = Enabled;
                     break;
                 }
             }
+            RefreshEnabledCount();
         });
     }
 

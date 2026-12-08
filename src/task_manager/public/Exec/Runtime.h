@@ -130,26 +130,6 @@ namespace utilpp
         // Ordered shutdown. Blocks until tasks complete or timeout.
         static void Shutdown();
 
-        // Make CRT / debug-heap failures non-interactive.
-        //
-        // An assertion or a heap-corruption report breaks into the debugger.
-        // With no debugger attached, Windows raises the Visual Studio JIT
-        // dialog or the "program has stopped working" box, and the process sits
-        // there until a human clicks it - a popup nobody asked for, on the
-        // desktop of whoever is running the build.
-        //
-        // The guard covers the whole failure path:
-        //   - CRT assertion / debug heap report  -> one line on the console
-        //   - access violation (corrupted heap)  -> one line, then a quiet exit
-        //   - anything left unhandled             -> one line, then a quiet exit
-        //
-        // It is installed automatically when the runtime is loaded, so every
-        // process that links it behaves the same way - the application
-        // included - in debug and in release. Set UTILPP_SILENT_CRASHES=0 to
-        // restore the normal behaviour (break into the debugger) when debugging
-        // on purpose.
-        static void EnableSilentCrashes();
-
         // Non-copyable / non-movable (holds async_scope / run_loop members).
         Runtime(const Runtime&) = delete;
         Runtime& operator=(const Runtime&) = delete;

@@ -302,6 +302,10 @@ namespace utilpp
 
         // Drain the posted changes and apply them to the table. Only the
         // advancing thread calls this.
+        // Publishes the exact number of enabled callbacks. Runs on the advancing
+        // thread, after any change to the table.
+        void RefreshEnabledCount() noexcept;
+
         void ApplyPendingCallbacks() noexcept;
     };
 

@@ -9,16 +9,9 @@
 
 #include <LoggerHelper.h>
 
-#if defined(_WIN32)
-#include <Windows.h>
-#include <crtdbg.h>
-#include <dbghelp.h>
-#endif
-
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -26,378 +19,6 @@
 
 namespace utilpp
 {
-#if defined(_WIN32)
-    namespace
-    {
-        constexpr DWORD kFatalExceptionCodes[] = {
-            EXCEPTION_ACCESS_VIOLATION,
-            EXCEPTION_DATATYPE_MISALIGNMENT,
-            EXCEPTION_ILLEGAL_INSTRUCTION,
-            EXCEPTION_IN_PAGE_ERROR,
-            EXCEPTION_INT_DIVIDE_BY_ZERO,
-            EXCEPTION_INT_OVERFLOW,
-            EXCEPTION_PRIV_INSTRUCTION,
-            EXCEPTION_FLT_DIVIDE_BY_ZERO,
-            EXCEPTION_FLT_OVERFLOW,
-            EXCEPTION_FLT_STACK_CHECK,
-            EXCEPTION_FLT_UNDERFLOW,
-        };
-
-        bool IsFatalException(DWORD Code) noexcept
-        {
-            for (DWORD Fatal : kFatalExceptionCodes)
-            {
-                if (Code == Fatal)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // Terminates the process without going through the unhandled-exception
-        // path. That path is what opens the "program has stopped working" box
-        // and the Visual Studio just-in-time debugger prompt.
-        void TerminateQuietly(const char* What) noexcept
-        {
-            std::fprintf(stderr, "[exec] %s - terminating the process quietly\n", What);
-            std::fflush(stderr);
-            ::TerminateProcess(::GetCurrentProcess(), 3);
-        }
-
-        // ---------------------------------------------------------------------
-        // Stack dump for the failure path.
-        //
-        // dbghelp is loaded when the module is loaded, not from the crash
-        // handler: a crash can happen while the loader lock is held, and
-        // LoadLibrary would fail there. Loading it dynamically keeps the module
-        // free of a link-time dependency on dbghelp.
-        // ---------------------------------------------------------------------
-        using SymInitializeFn  = BOOL(WINAPI*)(HANDLE, PCSTR, BOOL);
-        using SymFromAddrFn    = BOOL(WINAPI*)(HANDLE, DWORD64, DWORD64*, PVOID);
-        using SymCleanupFn     = BOOL(WINAPI*)(HANDLE);
-        using SymSetOptionsFn  = DWORD(WINAPI*)(DWORD);
-        using SymFunctionTableFn = BOOL(WINAPI*)(HANDLE, DWORD64, PDWORD64, PDWORD64);
-        using SymGetModuleBaseFn = DWORD64(WINAPI*)(HANDLE, DWORD64);
-        using SymLoadModuleExFn = DWORD64(WINAPI*)(HANDLE, HANDLE, PCSTR, DWORD, DWORD,
-                                                   PMODLOAD_DATA, DWORD);
-        using StackWalkFn      = BOOL(WINAPI*)(DWORD64, HANDLE, HANDLE, LPSTACKFRAME64,
-                                                PVOID, PVOID, SymFunctionTableFn,
-                                                SymGetModuleBaseFn, PVOID);
-
-        HMODULE         g_Dbghelp = nullptr;
-        SymInitializeFn g_SymInit = nullptr;
-        SymFromAddrFn   g_SymFrom = nullptr;
-        SymCleanupFn    g_SymDone = nullptr;
-        SymSetOptionsFn g_SymOpts = nullptr;
-        SymFunctionTableFn g_SymFuncTable = nullptr;
-        SymGetModuleBaseFn g_SymModuleBase = nullptr;
-        SymLoadModuleExFn g_SymLoadModule = nullptr;
-        StackWalkFn     g_StackWalk = nullptr;
-        bool            g_SymbolsReady = false;
-
-        void InitSymbols() noexcept
-        {
-            if (g_Dbghelp != nullptr)
-            {
-                return;
-            }
-
-            // The dbghelp that ships with Windows is often too old to read a
-            // current toolchain's PDB, so the copy from the installed SDK is
-            // preferred; the system one is the fallback.
-            //
-            // Loaded on demand (at the first crash) rather than when the module
-            // is loaded: doing it at load time walks every module of the
-            // process, which is not free and is not worth it for a path that
-            // usually never runs.
-            static constexpr wchar_t kSdkDbgHelp[] =
-                L"C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\dbghelp.dll";
-            g_Dbghelp = ::LoadLibraryW(kSdkDbgHelp);
-            if (g_Dbghelp == nullptr)
-            {
-                g_Dbghelp = ::LoadLibraryW(L"dbghelp.dll");
-            }
-            if (g_Dbghelp == nullptr)
-            {
-                return;
-            }
-
-            g_SymInit = reinterpret_cast<SymInitializeFn>(::GetProcAddress(g_Dbghelp, "SymInitialize"));
-            g_SymFrom = reinterpret_cast<SymFromAddrFn>(::GetProcAddress(g_Dbghelp, "SymFromAddr"));
-            g_SymDone = reinterpret_cast<SymCleanupFn>(::GetProcAddress(g_Dbghelp, "SymCleanup"));
-            g_SymOpts = reinterpret_cast<SymSetOptionsFn>(::GetProcAddress(g_Dbghelp, "SymSetOptions"));
-            g_SymFuncTable =
-                reinterpret_cast<SymFunctionTableFn>(::GetProcAddress(g_Dbghelp, "SymFunctionTableAccess64"));
-            g_SymModuleBase =
-                reinterpret_cast<SymGetModuleBaseFn>(::GetProcAddress(g_Dbghelp, "SymGetModuleBase64"));
-            g_SymLoadModule =
-                reinterpret_cast<SymLoadModuleExFn>(::GetProcAddress(g_Dbghelp, "SymLoadModuleEx"));
-            g_StackWalk = reinterpret_cast<StackWalkFn>(::GetProcAddress(g_Dbghelp, "StackWalk64"));
-
-            if (g_SymInit != nullptr && g_SymFrom != nullptr)
-            {
-                if (g_SymOpts != nullptr)
-                {
-                    g_SymOpts(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
-                }
-                // The PDBs sit next to the binaries; the CRT's own symbols are not
-                // available offline, so those frames stay unresolved on purpose.
-                g_SymbolsReady = g_SymInit(::GetCurrentProcess(), nullptr, TRUE) != FALSE;
-
-                // DbgHelp does not register the modules of a process it did not
-                // debug, so they have to be loaded explicitly for their symbols to
-                // be found.
-                if (g_SymbolsReady && g_SymLoadModule != nullptr)
-                {
-                    char Path[MAX_PATH] = {};
-                    ::GetModuleFileNameA(nullptr, Path, MAX_PATH);
-                    g_SymLoadModule(::GetCurrentProcess(), nullptr, Path, 0, 0, nullptr, 0);
-
-                    HMODULE Self = nullptr;
-                    if (::GetModuleHandleExA(
-                            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCSTR>(&InitSymbols), &Self) != 0)
-                    {
-                        ::GetModuleFileNameA(Self, Path, MAX_PATH);
-                        g_SymLoadModule(::GetCurrentProcess(), nullptr, Path, 0, 0, nullptr, 0);
-                    }
-                }
-            }
-        }
-
-        void PrintFrame(const char* Prefix, DWORD64 Address) noexcept
-        {
-            char Name[512] = {};
-            DWORD64 Displacement = 0;
-            if (g_SymbolsReady && g_SymFrom != nullptr
-                && g_SymFrom(::GetCurrentProcess(), Address, &Displacement, Name) != FALSE)
-            {
-                std::fprintf(stderr, "    %s %s + 0x%llx\n", Prefix, Name,
-                             static_cast<unsigned long long>(Displacement));
-                return;
-            }
-
-            HMODULE Module = nullptr;
-            char Path[MAX_PATH] = {};
-            unsigned long long Offset = 0;
-            if (::GetModuleHandleExA(
-                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                    reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(Address)), &Module) != 0)
-            {
-                ::GetModuleFileNameA(Module, Path, MAX_PATH);
-                Offset = static_cast<unsigned long long>(Address)
-                    - reinterpret_cast<unsigned long long>(reinterpret_cast<unsigned char*>(Module));
-            }
-            std::fprintf(stderr, "    %s %s+0x%llx  %s\n", Prefix, Path, Offset, Path);
-        }
-
-        // Walks the stack of the faulting context, not the handler's own stack:
-        // the handler runs inside the exception dispatch, and its frames say
-        // nothing about where the fault happened.
-        void DumpFaultingStack(const EXCEPTION_POINTERS* Info) noexcept
-        {
-            if (Info == nullptr || Info->ContextRecord == nullptr || g_StackWalk == nullptr
-                || g_SymFuncTable == nullptr || g_SymModuleBase == nullptr)
-            {
-                return;
-            }
-
-            CONTEXT Context = *Info->ContextRecord;
-            STACKFRAME64 Frame = {};
-            Frame.AddrPC.Offset = Context.Rip;
-            Frame.AddrPC.Mode = AddrModeFlat;
-            Frame.AddrStack.Offset = Context.Rsp;
-            Frame.AddrStack.Mode = AddrModeFlat;
-            Frame.AddrFrame.Offset = Context.Rbp;
-            Frame.AddrFrame.Mode = AddrModeFlat;
-
-            for (int i = 0; i < 40; ++i)
-            {
-                if (g_StackWalk(IMAGE_FILE_MACHINE_AMD64, ::GetCurrentProcess(), ::GetCurrentThread(),
-                                &Frame, &Context, nullptr, g_SymFuncTable, g_SymModuleBase, nullptr) == 0)
-                {
-                    break;
-                }
-                if (Frame.AddrPC.Offset == 0)
-                {
-                    break;
-                }
-                char Prefix[16];
-                std::snprintf(Prefix, sizeof(Prefix), "#%d", i);
-                PrintFrame(Prefix, Frame.AddrPC.Offset);
-            }
-        }
-
-        void DumpStack(const char* What) noexcept
-        {
-            InitSymbols();
-
-            std::fprintf(stderr, "[exec] %s - stack:\n", What);
-            std::fprintf(stderr, "[exec] symbols: dbghelp=%p ready=%d\n",
-                         static_cast<void*>(g_Dbghelp), g_SymbolsReady ? 1 : 0);
-            std::fflush(stderr);
-
-            void* Frames[48] = {};
-            const USHORT Captured = ::CaptureStackBackTrace(0, 48, Frames, nullptr);
-            for (USHORT i = 0; i < Captured; ++i)
-            {
-                char Prefix[16];
-                std::snprintf(Prefix, sizeof(Prefix), "#%u", i);
-                PrintFrame(Prefix, reinterpret_cast<DWORD64>(Frames[i]));
-            }
-            std::fflush(stderr);
-        }
-
-        // The debug heap reports a corrupted block through the CRT report
-        // mechanism, not through an exception - so the vectored handler never
-        // sees it. This hook prints where the report came from.
-        int __cdecl OnCrtReport(int Type, char* Message, int* User)
-        {
-            (void)User;
-            static const char* kNames[] = { "?", "?", "assert", "error", "warn" };
-            const char* Name = (Type >= 0 && Type < 5) ? kNames[Type] : "?";
-            std::fprintf(stderr, "[exec] CRT report (%s): %s\n", Name, Message ? Message : "");
-            std::fflush(stderr);
-            DumpStack("CRT report");
-            return 0;       // let the CRT continue its normal handling
-        }
-
-        LONG WINAPI OnVectoredException(EXCEPTION_POINTERS* Info)
-        {
-            if (Info == nullptr || Info->ExceptionRecord == nullptr)
-            {
-                return EXCEPTION_CONTINUE_SEARCH;
-            }
-
-            const DWORD Code = Info->ExceptionRecord->ExceptionCode;
-
-            if (Code == EXCEPTION_BREAKPOINT)
-            {
-                // A CRT debug assertion. The CRT already printed the message
-                // (its report mode is the console), so the breakpoint only has
-                // to keep the process from opening a window.
-                //
-                // The process is terminated instead of continued: the heap may
-                // already be damaged, and running on is how a failing run turns
-                // into a hung one.
-                DumpStack("EXCEPTION_BREAKPOINT (CRT debug assertion)");
-                DumpFaultingStack(Info);
-                TerminateQuietly("EXCEPTION_BREAKPOINT (CRT debug assertion)");
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-
-            if (Code == EXCEPTION_STACK_OVERFLOW)
-            {
-                // No stack left to format a message on.
-                ::TerminateProcess(::GetCurrentProcess(), 3);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-
-            if (IsFatalException(Code))
-            {
-                // Heap corruption surfaces here as an access violation. Handling
-                // it in this process keeps it away from WER and the JIT prompt.
-                char What[64];
-                std::snprintf(What, sizeof(What), "fatal exception 0x%08lX",
-                              static_cast<unsigned long>(Code));
-                DumpStack(What);
-                DumpFaultingStack(Info);
-                TerminateQuietly(What);
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
-
-        // Last line of defence: anything that still reaches the unhandled
-        // exception path is terminated here instead of being handed to Windows.
-        LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* Info)
-        {
-            const DWORD Code = (Info != nullptr && Info->ExceptionRecord != nullptr)
-                ? Info->ExceptionRecord->ExceptionCode
-                : 0;
-
-            char What[64];
-            std::snprintf(What, sizeof(What), "unhandled exception 0x%08lX",
-                          static_cast<unsigned long>(Code));
-            TerminateQuietly(What);
-            return TRUE;           // handled: the default handler never runs
-        }
-    }
-#endif
-
-    void Runtime::EnableSilentCrashes()
-    {
-#if defined(_WIN32)
-        // Silent by default: a failing build must not put a window on someone's
-        // desktop. UTILPP_SILENT_CRASHES=0 restores the normal behaviour (break
-        // into the debugger), which is what you want when debugging on purpose.
-        //
-        // Active in release builds too: the failure mode this guards against
-        // (a corrupted heap) is not a debug-only problem.
-        const char* Override = std::getenv("UTILPP_SILENT_CRASHES");
-        bool Silent = true;
-        if (Override != nullptr
-            && (Override[0] == '0' || Override[0] == 'n' || Override[0] == 'N'))
-        {
-            Silent = false;      // never swallow
-        }
-
-        if (!Silent)
-        {
-            return;
-        }
-
-        // No "program has stopped working" box.
-        ::SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
-
-        // CRT reports go to stdout, not to a message box.
-        //
-        // _WRITE_ABORT_MSG only: _CALL_REPORTFAULT would make abort() call
-        // ReportFault(), which is the Windows Error Reporting path - the very
-        // thing that opens a dialog on someone's desktop.
-        _set_abort_behavior(0, _WRITE_ABORT_MSG);
-        _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDOUT);
-        _CrtSetReportMode(_CRT_ERROR, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDOUT);
-        _CrtSetReportMode(_CRT_WARN, _CRTDBG_MODE_FILE);
-        _CrtSetReportFile(_CRT_WARN, _CRTDBG_FILE_STDOUT);
-
-        // A corrupted heap block is reported through the CRT report mechanism,
-        // not through an exception, so the vectored handler never sees it. Hook
-        // the reports to print where they come from.
-        _CrtSetReportHook(&OnCrtReport);
-
-        // EXCEPTION_VECTORED_HANDLER_FIRST: the exception is handled before a
-        // debugger or the default handler can break on it.
-        ::AddVectoredExceptionHandler(1, &OnVectoredException);
-
-        // Nothing that reaches the unhandled-exception path may reach Windows:
-        // that is what offers the just-in-time debugger.
-        ::SetUnhandledExceptionFilter(&OnUnhandledException);
-#endif
-    }
-
-#if defined(_WIN32)
-    namespace
-    {
-        // Installed when the runtime is loaded, so every process that links it
-        // (the application included) fails the same way: no dialog on a
-        // developer's desktop.
-        struct SilentCrashInstaller
-        {
-            SilentCrashInstaller()
-            {
-                Runtime::EnableSilentCrashes();
-            }
-        };
-        const SilentCrashInstaller g_SilentCrashInstaller;
-    }
-#endif
-
     // -------------------------------------------------------------------------
     // Singleton
     //
@@ -511,18 +132,20 @@ namespace utilpp
             TaskScope.reset();           // exit cleanups run while pools are alive
         }
 
-        if (TimerCtx)
         {
-            TimerCtx.reset();            // joins the timer thread
-        }
-
-        {
+            // Same order as Shutdown(): no driver may arm a timer into a context
+            // that is about to die.
             const auto DrainDeadline = std::chrono::steady_clock::now() + Cfg.ShutdownTimeout;
             while (DriverInFlight.load(std::memory_order_acquire) > 0
                    && std::chrono::steady_clock::now() < DrainDeadline)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+        }
+
+        if (TimerCtx)
+        {
+            TimerCtx.reset();            // joins the timer thread
         }
 
         IoPool.reset();                  // joins the workers, frees the bookkeeping
@@ -690,6 +313,14 @@ namespace utilpp
     {
         auto* Self = this;
 
+        // Never arm into a timer context that is gone, and never arm while the
+        // runtime is shutting down: this is the only place the chain can extend
+        // its own lifetime past a stop request.
+        if (TimerCtx == nullptr || ShuttingDown.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
         // Wait for what is left of the period: the time the previous advance
         // already consumed is subtracted, so the cadence stays fixed instead of
         // drifting by the work time of every advance.
@@ -716,10 +347,24 @@ namespace utilpp
               })
             | stdexec::continues_on(Pool)
             | stdexec::then([Self, F, Pool, Period]() noexcept {
-                  Self->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel);
-                  if (F->IsStopped())
+                  // The handshake is released when this body LEAVES, not on entry:
+                  // the last statement re-arms the timer, and arming touches the
+                  // timer context. Releasing at the entry left that step
+                  // unaccounted, so Shutdown could destroy the context while a
+                  // worker was still arming into it (use-after-free, and the
+                  // crash lands in std::thread::get_id inside the context).
+                  struct Released
                   {
-                      return;   // the frame was stopped: do not re-arm
+                      Runtime* Owner;
+                      ~Released()
+                      {
+                          Owner->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel);
+                      }
+                  } Release{ Self };
+
+                  if (F->IsStopped() || Self->ShuttingDown.load(std::memory_order_acquire))
+                  {
+                      return;   // frame stopped, or the runtime is going away: no re-arm
                   }
 
                   // Idle frames are skipped: no callback to run, no waiter to
@@ -853,24 +498,12 @@ namespace utilpp
         //    pools are not stopped in Shutdown().
         Self.TaskScope.reset();
 
-        // 6. Stop the timer context. Its destructor is the only public way to
-        //    stop the timer thread: the armed timers complete with set_stopped
-        //    instead of firing, so no timer completion can transfer onto a pool
-        //    that is about to go away.
-        Self.TimerCtx.reset();
-
-        // 7. Now that no producer can reach the pools any more, destroy them.
-        //    Every producer is accounted for:
-        //      - the pool-frame drivers: stopped in step 1, and their armed
-        //        timers are cancelled in step 6;
-        //      - the tasks' exit cleanups: run in step 5, while the pools are
-        //        alive;
-        //      - anything else holding a PoolScheduler: the runtime is shut
-        //        down, so there is nothing left to schedule.
-        // 7. Destroy the pools. The timer thread is gone (step 6 joined it) and
-        //    the driver handshake brackets every transfer, so drain the counter
-        //    as a belt-and-braces check: a non-zero count here would mean an
-        //    enqueue is still in flight against a pool about to be destructed.
+        // 6. Let every in-flight driver body finish, then stop the timer context.
+        //    The order is the fix: a driver that is inside its body may still be
+        //    about to arm a timer, and arming touches the context. Draining first
+        //    means the last arm has happened (or was refused by the shutting-down
+        //    flag) before the context dies. The frames were stopped in step 1, so
+        //    at most one body per pool frame is pending.
         {
             const auto DrainDeadline = std::chrono::steady_clock::now() + Self.Cfg.ShutdownTimeout;
             while (Self.DriverInFlight.load(std::memory_order_acquire) > 0
@@ -881,11 +514,28 @@ namespace utilpp
             if (Self.DriverInFlight.load(std::memory_order_acquire) > 0)
             {
                 SIMPLELOG_LOGGER_WARN("exec",
-                                      "Runtime::Shutdown: driver handshake did not drain; "
-                                      "destroying the pools anyway");
+                                      "Runtime::Shutdown: driver handshake did not drain ({})",
+                                      Self.DriverInFlight.load(std::memory_order_acquire));
             }
         }
 
+        // Its destructor is the only public way to stop the timer thread: the armed
+        // timers complete with set_stopped instead of firing, so no timer
+        // completion can transfer onto a pool that is about to go away.
+        Self.TimerCtx.reset();
+
+        // 7. Now that no producer can reach the pools any more, destroy them.
+        //    Every producer is accounted for:
+        //      - the pool-frame drivers: stopped in step 1, and their armed
+        //        timers are cancelled in step 6;
+        //      - the tasks' exit cleanups: run in step 5, while the pools are
+        //        alive;
+        //      - anything else holding a PoolScheduler: the runtime is shut
+        //        down, so there is nothing left to schedule.
+        // 7. Destroy the pools. Nothing can enqueue into them any more: the driver
+        //    bodies were drained and the frames stopped in step 1, the timer
+        //    thread was joined in step 6, and the tasks' exit cleanups ran in
+        //    step 5 while the pools were alive.
         // The pool-frame dispatch contexts point into the pools; release them
         // before the pools die.
         Self.IoFrameSched.reset();

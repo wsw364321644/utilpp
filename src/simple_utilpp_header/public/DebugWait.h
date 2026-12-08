@@ -16,11 +16,6 @@
  *
  *  Neither function opens a debugger: attaching is done externally (Visual
  *  Studio, WinDbg, lldb, gdb). Attach, then execution resumes automatically.
- *
- *  Do not call __debugbreak() / DebugBreak() for this purpose: the runtime's
- *  silent-crash guard (utilpp::Runtime::EnableSilentCrashes) installs a
- *  vectored exception handler that swallows breakpoints and terminates the
- *  process before a debugger can take over.
  */
 
 #include <simple_os_defs.h> // keeps windows.h min/max macros out; see DEVELOPMENT_GUIDELINES 6.1
