@@ -51,3 +51,4 @@ node_modules/
 additional_install_files/
 generated/
 rundir/
+temp/
