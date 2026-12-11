@@ -54,12 +54,22 @@ namespace utilpp
 
         // The pools are created with a no-op deleter (PoolDeleter): they are
         // never destroyed, see the note on the members.
+#if UTILPP_EXEC_POOL_ASIO
+        // exec::asio::asio_thread_pool takes a thread count only - there is no
+        // bwos_params (no queue sizing) and no per-thread scheduler handle.
+        IoPool.reset(new ThreadPool(Cfg.IoThreads));
+        CpuPool.reset(new ThreadPool(
+            Cfg.CpuThreads == 0
+                ? static_cast<std::uint32_t>(std::thread::hardware_concurrency())
+                : Cfg.CpuThreads));
+#else
         IoPool.reset(new ThreadPool(Cfg.IoThreads, Cfg.PoolParams));
         CpuPool.reset(new ThreadPool(
             Cfg.CpuThreads == 0
                 ? static_cast<std::uint32_t>(std::thread::hardware_concurrency())
                 : Cfg.CpuThreads,
             Cfg.PoolParams));
+#endif
         TimerCtx = std::make_unique<::exec::timed_thread_context>();
 
         // Captured for the pool-hosted frames: the dispatch context points at
@@ -73,12 +83,12 @@ namespace utilpp
         FrameState.reset(new utilpp::Frame(*this));
 
         // Pool frames are created on demand (Runtime::Frame(FrameKind::Io)), not
-        // here: a pool frame's driver is a perpetual "timer -> pool" transfer,
-        // and the pool's enqueue path creates and destroys vector iterators. Two
-        // threads doing that at the same time corrupt MSVC's process-global
-        // checked-iterator list, which surfaces much later as
-        // "ITERATOR LIST CORRUPTED!". A runtime that does not use a pool frame
-        // does not pay for that.
+        // here: a pool frame's driver is a perpetual *timer → pool* transfer that
+        // runs whether or not anything uses the frame, so creating them eagerly
+        // would hand every runtime two background transfers per period. The
+        // lifetime reason is secondary but real: each extra driver is one more
+        // external producer that Shutdown() has to drain before the pools may be
+        // destroyed. Regression case: exec_smoke (16).
         TaskScope = std::make_unique<AsyncScope>();
 
         // Bind main thread: record id and Diag name "Main".
@@ -111,16 +121,29 @@ namespace utilpp
         //
         // The pools ARE destroyed here - but only after every producer is gone:
         // frames stopped and their waiters woken, the task scope released while
-        // the pools are alive, the timer thread joined (armed timers complete
-        // with set_stopped), and the driver handshake drained. Destroying a
-        // static_thread_pool while an outside thread may still enqueue into it
-        // is a use-after-free (the destructor only joins the pool's own
-        // workers), which is why the order matters.
+        // the pools are alive, the driver handshake drained, the timer thread
+        // joined (armed timers complete with set_stopped), then the pool
+        // dispatch contexts released, then the pools. Destroying a pool while an
+        // outside thread may still enqueue into it is a use-after-free (the
+        // destructor only joins the pool's own workers), and so is destroying the
+        // scheduler a driver's dispatch context points at while that driver is
+        // still inside a tick body - which is why the schedulers outlive the
+        // handshake wait below.
+        // Reuse Shutdown's precondition, not just its order. Shutdown sets ShuttingDown
+        // before it drains the handshake; that flag is what makes SchedulePoolFrameAdvance
+        // refuse to re-arm, so the in-flight tick body is the last one and the count can
+        // reach zero. Without it, a driver body that entered before the frames were
+        // stopped re-arms, and WaitForDriversToIdle - which now waits indefinitely, by
+        // design - never returns. (This is the never-called-Shutdown() path.)
+        ShuttingDown.store(true, std::memory_order_seq_cst);
+
+        // Same producer-window close as Shutdown: no caller may sit between its guard and
+        // its use of TaskScope / pools when we start freeing them.
+        const bool producersIdle = WaitProducersIdle(Cfg.ShutdownTimeout);
+
         StopPoolFrames();
         IoFrameState.reset();
         CpuFrameState.reset();
-        IoFrameSched.reset();
-        CpuFrameSched.reset();
 
         if (FrameState)
         {
@@ -129,295 +152,74 @@ namespace utilpp
 
         if (TaskScope)
         {
-            TaskScope.reset();           // exit cleanups run while pools are alive
-        }
-
-        {
-            // Same order as Shutdown(): no driver may arm a timer into a context
-            // that is about to die.
-            const auto DrainDeadline = std::chrono::steady_clock::now() + Cfg.ShutdownTimeout;
-            while (DriverInFlight.load(std::memory_order_acquire) > 0
-                   && std::chrono::steady_clock::now() < DrainDeadline)
+            if (producersIdle)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                TaskScope.reset();       // exit cleanups run while pools are alive
+            }
+            else
+            {
+                TaskScope.release();     // a producer may still be spawning into it
             }
         }
 
-        if (TimerCtx)
+        // No driver may arm a timer into a context that is about to die, and no driver
+        // may dispatch through a scheduler that is about to die. This fallback path (the
+        // app never called Shutdown) waits BOUNDED: unlike Shutdown it has not drained a
+        // stopped scope, so a hop can be stuck with no pool completion. If the handshake
+        // does not drain, destroying the timer/pools would be a use-after-free - and with
+        // AeDebug that surfaces as a dialog, not a clean exit - so they are intentionally
+        // LEAKED instead. At process exit the OS reclaims them; a leaked pool is harmless,
+        // a destroyed-under-use one is a crash. (review #4/#5)
+        const bool drained = WaitForDriversToIdle(Cfg.ShutdownTimeout);
+        const bool resourcesSafe = drained && producersIdle;
+
+        if (resourcesSafe)
         {
-            TimerCtx.reset();            // joins the timer thread
-        }
-
-        IoPool.reset();                  // joins the workers, frees the bookkeeping
-        CpuPool.reset();
-
-        {
-            std::lock_guard<std::mutex> Lock(SerialMtx);
-            Serials.clear();             // single_thread_context dtor: finish() + join()
-        }
-
-        MainLoop.RequestStop();
-    }
-
-    // -------------------------------------------------------------------------
-    // Thread naming
-    //
-    // static_thread_pool exposes no handle, so naming is done by running a sentinel
-    // task pinned to each thread (get_scheduler_on_thread). sync_wait ensures naming
-    // completes before Init returns.
-    // -------------------------------------------------------------------------
-    void Runtime::NamePoolThreads()
-    {
-        if (!Cfg.NameThreads)
-        {
-            return;
-        }
-
-        auto NamePool = [this](ThreadPool& Pool, std::string_view Tag) {
-            const std::uint32_t N = Pool.available_parallelism();
-            const std::string TagStr(Tag);
-            const std::wstring Prefix = Cfg.ThreadNamePrefix;
-
-            for (std::uint32_t i = 0; i < N; ++i)
+            if (TimerCtx)
             {
-                auto Snd = stdexec::starts_on(Pool.get_scheduler_on_thread(i), stdexec::just())
-                         | stdexec::then([Prefix, TagStr, i]() {
-                               detail::NameCurrentThreadOnce(Prefix, TagStr, i);
-                           });
-                // just() never set_error, so sync_wait does not throw.
-                (void)stdexec::sync_wait(std::move(Snd));
+                TimerCtx.reset();            // joins the timer thread
             }
-        };
-
-        NamePool(*IoPool, "IO");
-        NamePool(*CpuPool, "CPU");
-    }
-
-    // -------------------------------------------------------------------------
-    // Per-frame drive
-    // -------------------------------------------------------------------------
-    void Runtime::Tick(float DeltaSeconds)
-    {
-        if (!IsStarted() || ShuttingDown.load(std::memory_order_acquire))
-        {
-            return;
-        }
-
-        // Order matters: advance the frame first (wakes last frame's waiters), then
-        // pump, so this frame's new NextFrame waiters are not woken in the same frame.
-        FrameState->Advance(DeltaSeconds);
-
-        std::size_t Executed = 0;
-        if (Cfg.MainPumpBudget.count() > 0)
-        {
-            Executed = MainLoop.PumpFor(Cfg.MainPumpBudget);
-            if (!MainLoop.IsEmpty())
-            {
-                DiagState->RecordPumpBudgetExceeded(Executed);
-            }
+            IoFrameSched.reset();
+            CpuFrameSched.reset();
+            IoPool.reset();                  // joins the workers, frees the bookkeeping
+            CpuPool.reset();
         }
         else
         {
-            Executed = MainLoop.Pump();
+            SIMPLELOG_LOGGER_WARN("exec",
+                                  "~Runtime: driver handshake did not drain ({} in flight) at "
+                                  "static destruction; armed={} entered={} left={}. This happens "
+                                  "only when Shutdown() was never called: by CRT teardown the pool "
+                                  "workers no longer service queued bodies (a sentinel posted to "
+                                  "IoPool/CpuPool here never runs), so the last armed hop(s) cannot "
+                                  "reach their RAII decrement. Leaving timer/pools alive instead of "
+                                  "destroying under use. Call Runtime::Shutdown() before main "
+                                  "returns to drain reliably (verified 10/10).",
+                                  DriverInFlight.load(std::memory_order_acquire),
+                                  DbgHopArmed.load(std::memory_order_relaxed),
+                                  DbgHopEnter.load(std::memory_order_relaxed),
+                                  DbgHopLeft.load(std::memory_order_relaxed));
+            // Deliberately no reset: leak the still-referenced execution resources.
+            TimerCtx.release();
+            IoPool.release();
+            CpuPool.release();
+            IoFrameSched.reset();            // just handles into the (leaked) pools
+            CpuFrameSched.reset();
         }
 
-        DiagState->RecordFrame(DeltaSeconds, MainLoop.GetDepth());
-    }
-
-    // -------------------------------------------------------------------------
-    // Pool-hosted frames
-    //
-    // A pool frame is driven by the runtime: the timer arms the next advance and
-    // the advance itself runs on a worker of the pool, so the frame's callbacks
-    // and its awaited continuations live on that pool.
-    // -------------------------------------------------------------------------
-    namespace
-    {
-        // Resume a frame waiter on a thread pool: the waiter is scheduled onto
-        // the pool, so the awaiting coroutine continues on one of its workers.
-        void DispatchToPool(void* Ctx, utilpp::Frame::Waiter* W) noexcept
         {
-            auto& Pool = *static_cast<utilpp::PoolScheduler*>(Ctx);
-            ::exec::start_detached(
-                stdexec::just() | stdexec::continues_on(Pool)
-                | stdexec::then([W]() noexcept { W->Run(); }));
-        }
-    }  // namespace
-
-    utilpp::Frame& Runtime::Frame(FrameKind Kind)
-    {
-        AssertStarted();
-
-        // The main frame exists once Init() has returned: it is driven by the
-        // host. The pool frames are created on first use - their driver is a
-        // perpetual "timer -> pool" transfer, and a runtime that does not need
-        // one should not pay for it.
-        switch (Kind)
-        {
-        case FrameKind::Main:
-            return *FrameState;
-        case FrameKind::Io:
-            return PoolFrame(FrameKind::Io);
-        case FrameKind::Cpu:
-            return PoolFrame(FrameKind::Cpu);
+            std::lock_guard<std::mutex> Lock(SerialMtx);
+            // Drop the registry reference for each stream. A node whose handles are still
+            // alive survives until they let go (its ~single_thread_context joins the thread
+            // then); with no handles, this frees it here.
+            for (auto& Entry : Serials)
+            {
+                SerialRelease(Entry.second);
+            }
+            Serials.clear();
         }
 
-        return *FrameState;   // unreachable: the enum has no other values
-    }
-
-    utilpp::Frame& Runtime::PoolFrame(FrameKind Kind)
-    {
-        // Created on first use, under a lock: two threads asking for the same
-        // pool frame must get the same one, and its driver must be armed once.
-        std::lock_guard<std::mutex> Lock(PoolFrameMtx);
-        std::shared_ptr<utilpp::Frame>& Slot =
-            (Kind == FrameKind::Io) ? IoFrameState : CpuFrameState;
-        if (!Slot)
-        {
-            Slot = CreatePoolFrame(Kind);
-        }
-        return *Slot;
-    }
-
-    std::shared_ptr<utilpp::Frame> Runtime::CreatePoolFrame(FrameKind Kind)
-    {
-        const std::chrono::milliseconds Period =
-            (Kind == FrameKind::Io) ? Cfg.IoFramePeriod : Cfg.CpuFramePeriod;
-
-        auto Created = std::shared_ptr<utilpp::Frame>(new utilpp::Frame(*this));
-
-        // The dispatch context must outlive this call, so it points at the
-        // Runtime's member - not at a local copy of the scheduler handle.
-        PoolScheduler* PoolCtx =
-            (Kind == FrameKind::Io) ? &*IoFrameSched : &*CpuFrameSched;
-        Created->SetPoolDispatch(&DispatchToPool, PoolCtx);
-        SchedulePoolFrameAdvance(Created, *PoolCtx, Period);
-        return Created;
-    }
-
-    void Runtime::StopPoolFrames() noexcept
-    {
-        if (IoFrameState)
-        {
-            IoFrameState->Stop();
-        }
-        if (CpuFrameState)
-        {
-            CpuFrameState->Stop();
-        }
-    }
-
-    void Runtime::SchedulePoolFrameAdvance(std::shared_ptr<utilpp::Frame> F,
-                                            PoolScheduler Pool,
-                                            std::chrono::steady_clock::duration Period)
-    {
-        auto* Self = this;
-
-        // Never arm into a timer context that is gone, and never arm while the
-        // runtime is shutting down: this is the only place the chain can extend
-        // its own lifetime past a stop request.
-        if (TimerCtx == nullptr || ShuttingDown.load(std::memory_order_acquire))
-        {
-            return;
-        }
-
-        // Wait for what is left of the period: the time the previous advance
-        // already consumed is subtracted, so the cadence stays fixed instead of
-        // drifting by the work time of every advance.
-        const auto Delay = F->DelayToNextAdvance(Period);
-
-        // The timer context is used directly, not the Timer() accessor: the
-        // driver is armed during Init(), before the runtime is marked started.
-        //
-        // The chain is deliberately NOT spawned into the runtime's scope: it
-        // re-arms itself, so it would keep the scope from ever draining.
-        // exec::start_detached is the only option for a self-perpetuating chain.
-        //
-        // The driver handshake brackets the transfer: incremented on the timer
-        // thread BEFORE the enqueue into the pool happens, decremented on the
-        // pool worker once the transfer (and its enqueue into the pool's
-        // bookkeeping) has completed. Shutdown joins the timer thread and then
-        // drains this counter, so no enqueue can be in flight while a pool
-        // destructor runs.
-        ::exec::start_detached(
-            ::exec::schedule_after(TimerCtx->get_scheduler(),
-                                   std::chrono::duration_cast<TimedScheduler::duration>(Delay))
-            | stdexec::then([Self]() noexcept {
-                  Self->DriverInFlight.fetch_add(1, std::memory_order_acq_rel);
-              })
-            | stdexec::continues_on(Pool)
-            | stdexec::then([Self, F, Pool, Period]() noexcept {
-                  // The handshake is released when this body LEAVES, not on entry:
-                  // the last statement re-arms the timer, and arming touches the
-                  // timer context. Releasing at the entry left that step
-                  // unaccounted, so Shutdown could destroy the context while a
-                  // worker was still arming into it (use-after-free, and the
-                  // crash lands in std::thread::get_id inside the context).
-                  struct Released
-                  {
-                      Runtime* Owner;
-                      ~Released()
-                      {
-                          Owner->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel);
-                      }
-                  } Release{ Self };
-
-                  if (F->IsStopped() || Self->ShuttingDown.load(std::memory_order_acquire))
-                  {
-                      return;   // frame stopped, or the runtime is going away: no re-arm
-                  }
-
-                  // Idle frames are skipped: no callback to run, no waiter to
-                  // wake. The tick itself is all an unused pool frame costs.
-                  if (F->HasWork())
-                  {
-                      try
-                      {
-                          F->AdvanceAuto();
-                      }
-                      catch (const std::exception& E)
-                      {
-                          SIMPLELOG_LOGGER_ERROR("exec", "pool frame callback threw: {}", E.what());
-                      }
-                      catch (...)
-                      {
-                          SIMPLELOG_LOGGER_ERROR("exec", "pool frame callback threw an unknown exception");
-                      }
-                  }
-
-                  Self->SchedulePoolFrameAdvance(F, Pool, Period);
-              }));
-    }
-
-    // -------------------------------------------------------------------------
-    // Named serial streams
-    // -------------------------------------------------------------------------
-    SerialScheduler Runtime::Serial(std::string_view Name)
-    {
-        AssertStarted();
-
-        std::string Key(Name);
-
-        std::lock_guard<std::mutex> Lock(SerialMtx);
-        auto It = Serials.find(Key);
-        if (It == Serials.end())
-        {
-            // single_thread_context is non-movable; hold via unique_ptr.
-            auto Ctx = std::make_unique<SerialContext>();
-            It = Serials.emplace(std::move(Key), std::move(Ctx)).first;
-        }
-        return It->second->get_scheduler();
-    }
-
-    void Runtime::ReleaseSerial(std::string_view Name)
-    {
-        std::lock_guard<std::mutex> Lock(SerialMtx);
-        auto It = Serials.find(std::string(Name));
-        if (It != Serials.end())
-        {
-            // Destroying single_thread_context calls finish() + join() on its thread.
-            Serials.erase(It);
-        }
+        MainLoop.RequestStop();
     }
 
     // -------------------------------------------------------------------------
@@ -432,6 +234,29 @@ namespace utilpp
     // tasks awaiting a main-thread continuation would deadlock. Instead observe
     // when_empty via start_detached and a heap flag (safe even if this returns early).
     // -------------------------------------------------------------------------
+    bool Runtime::WaitProducersIdle(std::chrono::milliseconds Budget) noexcept
+    {
+        // A producer holds the count only across a non-blocking spawn (no user code), so a
+        // short yield spin is bounded and cheap - unlike the driver handshake, which can
+        // legitimately run a frame callback and therefore uses a condition variable.
+        // Budget <= 0 means wait until truly idle: on the healthy Shutdown() path a producer
+        // always returns to zero (its window is enqueue-only), so this is effectively instant.
+        const bool forever = Budget.count() <= 0;
+        // Avoid time_point::max() - the windows.h max() macro is active in this TU.
+        const auto Deadline = forever
+            ? std::chrono::steady_clock::now() + std::chrono::hours{ 24 * 365 }
+            : std::chrono::steady_clock::now() + Budget;
+        while (ActiveProducers.load(std::memory_order_seq_cst) != 0)
+        {
+            if (!forever && std::chrono::steady_clock::now() >= Deadline)
+            {
+                return false;
+            }
+            std::this_thread::yield();
+        }
+        return true;
+    }
+
     void Runtime::Shutdown()
     {
         const auto Ptr = TClassSingletonHelper<Runtime>::AtomicPtr.load(std::memory_order_acquire);
@@ -447,10 +272,28 @@ namespace utilpp
         }
 
         // Idempotent: shutdown runs once.
-        if (Self.ShuttingDown.exchange(true, std::memory_order_acq_rel))
+        if (Self.ShuttingDown.exchange(true, std::memory_order_seq_cst))
         {
             return;
         }
+
+        // Close the check-then-use race BEFORE touching any shared member. A producer
+        // (Post/PoolBegin) that already passed its `ShuttingDown` check is still about to
+        // call TaskScope->spawn / pool->get_scheduler(); destroying those under it is the
+        // use-after-free that --race 12 hung on. The seq_cst exchange above plus the
+        // producer's seq_cst increment form the handshake: every producer is either
+        // counted here or will observe ShuttingDown and back off.
+        //
+        // Shutdown() is the SUPPORTED teardown path (the app calls it while the process and
+        // all pool workers are healthy), so it waits UNBOUNDED: a producer window is
+        // enqueue-only and always returns to zero, and every tracked task and the frame chain
+        // drain while the workers are alive. There is deliberately no timeout/leak here - if
+        // this ever blocks forever, the cause is a caller-supplied task that never completes
+        // (an infinite loop, a task awaiting something outside the runtime), which is a caller
+        // bug, not something the runtime should paper over by leaking its pools. ~Runtime (the
+        // unsupported "never called Shutdown()" path, where workers may already be stopped)
+        // keeps the bounded wait + safe-leak instead.
+        Self.WaitProducersIdle(std::chrono::milliseconds{ 0 });
 
         // 1. stop the frame signal
         if (Self.FrameState)
@@ -474,7 +317,9 @@ namespace utilpp
         //    waiting for, so the tasks would never finish.
         Self.TaskScope->request_stop();
 
-        // 3. observe scope drain; start_detached is not counted, so it won't self-block
+        // 3. observe scope drain; start_detached is not counted, so it won't self-block.
+        //    Unbounded on this path: pump the main thread so main-scheduled continuations
+        //    can run until the scope reports empty.
         auto EmptyFlag = std::make_shared<std::atomic_bool>(false);
         ::exec::start_detached(
             Self.TaskScope->when_empty(stdexec::just())
@@ -482,76 +327,77 @@ namespace utilpp
                   EmptyFlag->store(true, std::memory_order_release);
               }));
 
-        const auto Deadline = std::chrono::steady_clock::now() + Self.Cfg.ShutdownTimeout;
-        while (!EmptyFlag->load(std::memory_order_acquire)
-               && std::chrono::steady_clock::now() < Deadline)
         {
-            // Pump so main-scheduled coroutine continuations can finish.
-            Self.MainLoop.Pump();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            auto nextHeartbeat = std::chrono::steady_clock::now() + std::chrono::seconds{ 1 };
+            while (!EmptyFlag->load(std::memory_order_acquire))
+            {
+                Self.MainLoop.Pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (std::chrono::steady_clock::now() >= nextHeartbeat)
+                {
+                    SIMPLELOG_LOGGER_WARN("exec",
+                                          "Runtime::Shutdown: waiting for the task scope to drain "
+                                          "(if this never clears, a task never completes)");
+                    nextHeartbeat = std::chrono::steady_clock::now() + std::chrono::seconds{ 1 };
+                }
+            }
         }
 
         // 5. Destroy the task scope. This releases every task's coroutine frame,
         //    and with it exec::task's exit cleanup (at_coroutine_exit), which
         //    schedules back onto the pool. The pool must still be alive for
         //    that, and its workers must still be running - which is why the
-        //    pools are not stopped in Shutdown().
+        //    pools are not stopped in Shutdown(). Safe now: producers are idle
+        //    and the scope is empty.
         Self.TaskScope.reset();
 
         // 6. Let every in-flight driver body finish, then stop the timer context.
-        //    The order is the fix: a driver that is inside its body may still be
-        //    about to arm a timer, and arming touches the context. Draining first
-        //    means the last arm has happened (or was refused by the shutting-down
-        //    flag) before the context dies. The frames were stopped in step 1, so
-        //    at most one body per pool frame is pending.
-        {
-            const auto DrainDeadline = std::chrono::steady_clock::now() + Self.Cfg.ShutdownTimeout;
-            while (Self.DriverInFlight.load(std::memory_order_acquire) > 0
-                   && std::chrono::steady_clock::now() < DrainDeadline)
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if (Self.DriverInFlight.load(std::memory_order_acquire) > 0)
-            {
-                SIMPLELOG_LOGGER_WARN("exec",
-                                      "Runtime::Shutdown: driver handshake did not drain ({})",
-                                      Self.DriverInFlight.load(std::memory_order_acquire));
-            }
-        }
+        //    UNBOUNDED on this path: once StopPoolFrames() set the frames stopped, each
+        //    remaining hop's body returns at the `IsStopped() || ShuttingDown` guard BEFORE
+        //    running any user callback, so it cannot block - a live worker finishes it the
+        //    instant it is dequeued, and the count reaches zero. (The bounded+leak variant
+        //    lives in ~Runtime, for the case where the workers are no longer running at all.)
+        Self.WaitForDriversToIdle(std::chrono::milliseconds{ 0 });
 
-        // Its destructor is the only public way to stop the timer thread: the armed
-        // timers complete with set_stopped instead of firing, so no timer
-        // completion can transfer onto a pool that is about to go away.
+        // 6b. Release the frames while every resource a leftover waiter could be dispatched
+        //     onto is still alive: ~Frame runs Stop() (no-op) and applies any change still
+        //     queued in PendingCallbacks, freeing each caller-owned callable through its
+        //     Destroy thunk. Doing this here (not only in ~Runtime) means a frame torn down
+        //     by Shutdown cannot leak a registration that never reached an advance, and makes
+        //     that observable to the carriers.
+        Self.IoFrameState.reset();
+        Self.CpuFrameState.reset();
+        Self.FrameState.reset();
+
+        // 7. Destroy the execution resources. Producers are idle and the handshake drained,
+        //    so no driver body and no producer is touching the scope or a pool here.
+        //    Its destructor joins the timer thread; armed timers complete with set_stopped,
+        //    so no timer completion transfers onto a pool that is about to go away.
         Self.TimerCtx.reset();
 
-        // 7. Now that no producer can reach the pools any more, destroy them.
-        //    Every producer is accounted for:
-        //      - the pool-frame drivers: stopped in step 1, and their armed
-        //        timers are cancelled in step 6;
-        //      - the tasks' exit cleanups: run in step 5, while the pools are
-        //        alive;
-        //      - anything else holding a PoolScheduler: the runtime is shut
-        //        down, so there is nothing left to schedule.
-        // 7. Destroy the pools. Nothing can enqueue into them any more: the driver
-        //    bodies were drained and the frames stopped in step 1, the timer
-        //    thread was joined in step 6, and the tasks' exit cleanups ran in
-        //    step 5 while the pools were alive.
-        // The pool-frame dispatch contexts point into the pools; release them
-        // before the pools die.
+        // Release the dispatch contexts (they point into the pools) first, then the
+        // pools (destructor joins workers).
         Self.IoFrameSched.reset();
         Self.CpuFrameSched.reset();
-
-        // static_thread_pool's destructor joins its own workers and frees its
-        // bookkeeping. Every external producer is accounted for at this point:
-        //   - the pool-frame drivers: stopped in step 1, armed timers cancelled
-        //     in step 6, transfers bracketed by the handshake and drained above;
-        //   - the tasks' exit cleanups: ran in step 5, while the pools were
-        //     alive;
-        //   - anything else holding a PoolScheduler: the runtime is shut down,
-        //     so there is nothing left to schedule.
         Self.IoPool.reset();
         Self.CpuPool.reset();
         Self.MainLoop.RequestStop();
+
+        // 8. Join the named serial streams HERE, while the process is fully alive. A
+        //    single_thread_context destructor calls finish() + join() on its own thread;
+        //    doing that from ~Runtime instead (during static destruction) can hang, because
+        //    thread join at that late point is not dependable. Outstanding SerialHandle
+        //    references keep their node alive past this point (they free it when they go);
+        //    this only drops the registry reference. ~Runtime repeats this for the case
+        //    where Shutdown() was never called.
+        {
+            std::lock_guard<std::mutex> Lock(Self.SerialMtx);
+            for (auto& Entry : Self.Serials)
+            {
+                Runtime::SerialRelease(Entry.second);
+            }
+            Self.Serials.clear();
+        }
 
 
         // 4. timeout report
@@ -570,5 +416,6 @@ namespace utilpp
         // The instance itself is destroyed at process exit via the singleton
         // (pools/timer join then). Not reset here, so later Get() calls stay valid.
     }
+
 
 }  // namespace utilpp

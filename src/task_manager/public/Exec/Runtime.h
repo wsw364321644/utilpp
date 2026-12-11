@@ -25,7 +25,11 @@
 #include "Diag.h"
 #include "MainScheduler.h"
 
+#if UTILPP_EXEC_POOL_ASIO
+#include <exec/asio/asio_thread_pool.hpp>
+#else
 #include <exec/static_thread_pool.hpp>
+#endif
 #include <exec/single_thread_context.hpp>
 #include <exec/timed_thread_scheduler.hpp>
 #include <exec/async_scope.hpp>
@@ -35,12 +39,15 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <coroutine>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 namespace utilpp
@@ -50,8 +57,14 @@ namespace utilpp
     // -------------------------------------------------------------------------
     // Aliases so callers need not write ::exec:: everywhere
     // -------------------------------------------------------------------------
+#if UTILPP_EXEC_POOL_ASIO
+    using ThreadPool   = ::exec::asio::asio_thread_pool;
+#else
     using ThreadPool   = ::exec::static_thread_pool;
-    using PoolScheduler = ::exec::static_thread_pool::scheduler;
+#endif
+    // Derived so both backends work: exec::thread_pool_base::scheduler is a
+    // different type from exec::static_thread_pool::scheduler.
+    using PoolScheduler = decltype(std::declval<ThreadPool&>().get_scheduler());
     using TimedScheduler = ::exec::timed_thread_scheduler;
     using SerialContext = ::exec::single_thread_context;
     using AsyncScope    = ::exec::async_scope;
@@ -99,6 +112,23 @@ namespace utilpp
         std::chrono::milliseconds IoFramePeriod{ 5 };
         std::chrono::milliseconds CpuFramePeriod{ 5 };
     };
+
+    // -------------------------------------------------------------------------
+    // ErasedDone - the two completions a type-erased schedule() may deliver
+    //
+    // The trampolines are instantiated where the receiver lives (the caller's
+    // module), which is what keeps the receiver's own storage owned by the module
+    // that allocated it. Everything on the pool side stays behind Runtime::PoolBegin.
+    // -------------------------------------------------------------------------
+    struct ErasedDone
+    {
+        void* Self{ nullptr };
+        void (*SetValue)(void*) noexcept{ nullptr };
+        void (*SetStopped)(void*) noexcept{ nullptr };
+    };
+
+    class PoolHandle;
+    class SerialHandle;
 
     // -------------------------------------------------------------------------
     // Runtime
@@ -158,17 +188,29 @@ namespace utilpp
             return MainLoop;
         }
 
-        [[nodiscard]] PoolScheduler Io() noexcept
+        // The pools, as consumer-safe handles. These satisfy stdexec::scheduler, so
+        // ex::on(RT().Io(), ...), SpawnOn(RT().Io(), ...) and when_all over them work
+        // as they would with a concrete pool scheduler - but the caller never compiles
+        // the pool's own schedule(). See PoolHandle below and agent/README.md §7.2.3.
+        [[nodiscard]] PoolHandle Io() noexcept;
+
+        [[nodiscard]] PoolHandle Cpu() noexcept;
+
+#if UTILPP_TEST_EXPOSE_POOL
+        // The concrete scheduler, for the positive control only: handing this out is
+        // what produced ITERATOR LIST CORRUPT! on the static backend under /MT.
+        [[nodiscard]] PoolScheduler IoRaw() noexcept
         {
             AssertStarted();
             return IoPool->get_scheduler();
         }
 
-        [[nodiscard]] PoolScheduler Cpu() noexcept
+        [[nodiscard]] PoolScheduler CpuRaw() noexcept
         {
             AssertStarted();
             return CpuPool->get_scheduler();
         }
+#endif
 
         // Timer: use with exec::schedule_after / schedule_at. The timer thread
         // is joined by Shutdown() (timer context destroyed first), so a call
@@ -182,13 +224,32 @@ namespace utilpp
 
         // Named serial stream: tasks under the same name run strictly in order
         // (downloader, DB writes, log flush). Backed by single_thread_context.
-        [[nodiscard]] SerialScheduler Serial(std::string_view Name);
+        // Returns a SerialHandle that shares ownership of the context: the stream's
+        // thread lives until the runtime's registry entry AND every outstanding handle
+        // are gone, so ReleaseSerial can no longer dangle a scheduler a caller still
+        // holds. SerialHandle satisfies stdexec::scheduler (SpawnOn / continues_on work
+        // on it directly).
+        [[nodiscard]] SerialHandle Serial(std::string_view Name);
 
+        // Drops the runtime's registry entry for the name. The context survives while any
+        // handle is alive. Safe to call with outstanding handles - that is the point of the
+        // handle. A later Serial(name) starts a fresh stream.
         void ReleaseSerial(std::string_view Name);
 
-        // Raw pool refs for available_parallelism() / get_scheduler_on_thread().
-        [[nodiscard]] ThreadPool& IoPoolRaw() noexcept { AssertStarted(); return *IoPool; }
-        [[nodiscard]] ThreadPool& CpuPoolRaw() noexcept { AssertStarted(); return *CpuPool; }
+        // Internal: shared-ownership plumbing for SerialHandle. Every shared_ptr here is
+        // allocated, ref-counted and freed in THIS module; a handle only ever passes an
+        // opaque node pointer, so no std::shared_ptr is constructed or destroyed in a
+        // consumer module (which would be a cross-CRT free under /MT).
+        struct SerialNode;
+        static void SerialAddRef(SerialNode* N) noexcept;
+        static void SerialRelease(SerialNode* N) noexcept;
+        [[nodiscard]] static SerialScheduler SerialGetScheduler(SerialNode* N) noexcept;
+
+        // Io() / Cpu() hand out a PoolHandle, not the pool's own scheduler: under
+        // /MT the caller must never compile exec::static_thread_pool::schedule(),
+        // whose checked-iterator bookkeeping on the pool's vectors would then be
+        // guarded by two different CRT locks (agent/README.md §7.2.3). Thread counts
+        // are queried through PoolThreads().
 
         // =====================================================================
         // Lifetime
@@ -239,6 +300,79 @@ namespace utilpp
         // The frame of a context.
         [[nodiscard]] utilpp::Frame& Frame(FrameKind Kind);
 
+        // ---------------------------------------------------------------------
+        // Pool access that keeps exec::static_thread_pool inside this library
+        //
+        // /MT gives every module its own CRT, and at _ITERATOR_DEBUG_LEVEL=2 a
+        // container's live-iterator chain is guarded by a lock that lives in the CRT.
+        // So a pool scheduler handed to consumers would be scheduled from two modules
+        // under two locks over one chain. Neither entry point names the pool type:
+        // Post() erases the caller's work item (its new/delete pair stays in the
+        // caller's module), and PoolHandle routes schedule() through PoolBegin here.
+        // ---------------------------------------------------------------------
+
+        // A work item whose storage belongs to the module that created it.
+        struct ErasedWork
+        {
+            void* Self{ nullptr };
+            void (*Invoke)(void* Self) noexcept{ nullptr };
+            void (*Destroy)(void* Self) noexcept{ nullptr };   // null for non-owning
+        };
+
+        // Resume the awaiting coroutine on a worker of a pool.
+        class TASK_MANAGER_EXPORT SwitchAwaiter
+        {
+        public:
+            SwitchAwaiter(Runtime& R, FrameKind K) noexcept : Owner(&R), Kind(K) {}
+
+            SwitchAwaiter(const SwitchAwaiter&) = delete;
+            SwitchAwaiter& operator=(const SwitchAwaiter&) = delete;
+
+            // Always suspends: even on a matching thread the hop is what callers ask
+            // for, and skipping it would make the resume site depend on the caller.
+            bool await_ready() const noexcept { return false; }
+            void await_suspend(std::coroutine_handle<> H) noexcept;
+            void await_resume() const noexcept {}
+
+        private:
+            Runtime*  Owner;
+            FrameKind Kind;
+            std::coroutine_handle<> Handle{};
+
+            static void Resume(void* Self) noexcept;
+        };
+
+        //     co_await utilpp::RT().Switch(utilpp::Runtime::FrameKind::Io);
+        [[nodiscard]] SwitchAwaiter Switch(FrameKind Where) noexcept
+        {
+            AssertStarted();
+            return SwitchAwaiter(*this, Where);
+        }
+
+        // Run F on a pool worker. Posted work is tracked by the runtime's scope, so
+        // Shutdown() drains it. F must be invocable as void() and be movable.
+        template <class Fn>
+        void Post(FrameKind Where, Fn F)
+        {
+            static_assert(std::is_invocable_r_v<void, Fn&>, "posted work must be void()");
+            ErasedWork W{};
+            W.Self    = new Fn(std::move(F));                       // caller's heap
+            W.Invoke = [](void* S) noexcept { (*static_cast<Fn*>(S))(); };
+            W.Destroy = [](void* S) noexcept { delete static_cast<Fn*>(S); };   // caller's heap
+            PostErased(Where, W);
+        }
+
+        // Threads backing a pool; 0 for FrameKind::Main.
+        [[nodiscard]] std::uint32_t PoolThreads(FrameKind Kind) noexcept;
+
+        // Enqueue one schedule() hop on a pool; calls exactly one of Done's
+        // trampolines. Compiled here, so the pool type never reaches the caller.
+        //
+        // The completion may run INLINE, before this call returns - that is what
+        // happens once the runtime is shutting down. Nothing on this path may write
+        // to the operation state afterwards: the resumed coroutine can destroy it.
+        void PoolBegin(std::uint32_t WhichPool, ErasedDone Done) noexcept;
+
 
         // Detached-task scope. All spawns attach here and are awaited at shutdown.
         // Do not use exec::start_detached directly - it holds no operation_state,
@@ -273,6 +407,10 @@ namespace utilpp
 
         void NamePoolThreads();
 
+        // Out-of-line half of Post(): spawns the erased work item on the chosen pool.
+        // Kept out of the header so exec::static_thread_pool is never named there.
+        void PostErased(FrameKind Where, ErasedWork Work);
+
         // Create the frame of a pool and start its driver. Called on first use
         // of that pool's frame, so a runtime that does not use a pool frame
         // never starts the driver.
@@ -283,6 +421,23 @@ namespace utilpp
 
         // Wake the waiters of every pool frame with set_stopped.
         void StopPoolFrames() noexcept;
+
+        // Wait until no pool-frame driver hop is in flight (DriverInFlight == 0).
+        // Budget.count() <= 0 waits indefinitely (the reliable primary path: Shutdown
+        // has already request_stop'd the scope and pumped main, so the count is bounded
+        // and the last body notifies). A positive budget returns false if it expires.
+        // Event-driven (no sampling); a once-a-second heartbeat is logged while waiting
+        // so a genuinely stuck frame callback is diagnosable rather than silent.
+        bool WaitForDriversToIdle(std::chrono::milliseconds Budget) noexcept;
+
+        // Wait until no caller sits between passing its started/not-shutting check and
+        // finishing the synchronous use of TaskScope / IoPool / CpuPool (PostErased,
+        // PoolBegin). A producer holds the count only across a non-blocking spawn, so this
+        // is a short bounded yield wait - unlike the handshake, no user callback runs while
+        // it is held. Closes the check-then-use race with Shutdown tearing those members
+        // down. Returns false if it times out (a producer wedged; then the caller must leak
+        // rather than destroy the shared resources).
+        bool WaitProducersIdle(std::chrono::milliseconds Budget) noexcept;
 
         // Arm the next advance of a pool-hosted frame: the timer fires, then the
         // advance is scheduled onto the pool, so the frame's callbacks run on a
@@ -318,15 +473,33 @@ namespace utilpp
         // and as an access violation inside _static_thread_pool::num_threads.
         //
         // Destruction is therefore only safe once every external producer is
-        // gone, in this order: frames stopped -> tasks drained -> timer thread
-        // joined (its destructor is the only public way; armed timers complete
-        // with set_stopped) -> driver handshake drained -> pools destroyed.
+        // gone, in this order: frames stopped -> tasks drained -> driver handshake
+        // drained -> timer thread joined (its destructor is the only public way;
+        // armed timers complete with set_stopped) -> pools destroyed.
         // The pool-frame driver handshake: incremented on the timer thread
         // BEFORE the transfer onto the pool, decremented on the pool worker
-        // after the transfer (and its enqueue) has completed. Shutdown joins
-        // the timer thread first and then drains this counter, so no enqueue
-        // can be in flight while a pool destructor runs.
+        // after the transfer (and its enqueue) has completed. The handshake is
+        // drained BEFORE the timer context is destroyed, because the last
+        // statement of a driver body arms the next timer, and arming touches the
+        // context.
         std::atomic_int DriverInFlight{ 0 };
+
+        // Wake-up path for WaitForDriversToIdle. Hot path cost is one relaxed-ish
+        // atomic load: the lock and the notify are only taken when somebody is
+        // actually waiting, which happens during shutdown.
+        std::atomic_bool DriverWaiting{ false };
+        std::mutex DriverMtx;
+        std::condition_variable DriverCv;
+
+        // Orphan-localisation counters (remediation plan 3.2). The handshake decrement is
+        // unconditional RAII on pool-body entry, so a leaked +1 can only be a hop whose pool
+        // body never ran. These three split the cause: armed = +1 taken on the timer thread;
+        // entered = the continues_on(Pool) body started on a worker; left = that body finished.
+        //   armed > entered  -> body was enqueued to the pool but NO worker ran it
+        //   entered > left   -> a body is stuck inside Advance/re-arm (user callback)
+        std::atomic<unsigned long long> DbgHopArmed{ 0 };
+        std::atomic<unsigned long long> DbgHopEnter{ 0 };
+        std::atomic<unsigned long long> DbgHopLeft{ 0 };
 
         std::unique_ptr<ThreadPool> IoPool;
         std::unique_ptr<ThreadPool> CpuPool;
@@ -334,9 +507,13 @@ namespace utilpp
 
         std::unique_ptr<AsyncScope> TaskScope;
 
-        // Named serial streams. single_thread_context is non-movable -> unique_ptr.
+        // Named serial streams. The map owns one reference to each node (the "registry"
+        // ref); each outstanding SerialHandle owns another. A node frees its
+        // single_thread_context only when the last of these goes, so ReleaseSerial cannot
+        // dangle a scheduler a caller still holds. single_thread_context is non-movable, so
+        // it lives behind a shared_ptr owned by the node.
         mutable std::mutex SerialMtx;
-        std::unordered_map<std::string, std::unique_ptr<SerialContext>> Serials;
+        std::unordered_map<std::string, SerialNode*> Serials;
 
         std::unique_ptr<utilpp::Frame> FrameState;
         std::unique_ptr<utilpp::Diag> DiagState;
@@ -359,11 +536,223 @@ namespace utilpp
 
         std::atomic_bool Started{ false };
         std::atomic_bool ShuttingDown{ false };
+
+        // Producers currently between their guard check and finishing the synchronous use
+        // of TaskScope / IoPool / CpuPool. See WaitProducersIdle.
+        std::atomic<unsigned> ActiveProducers{ 0 };
     };
 
     [[nodiscard]] inline Runtime& RT() noexcept
     {
         return Runtime::Get();
     }
+
+    // =========================================================================
+    // PoolHandle / PoolSender - a pool scheduler that is safe to hand out
+    //
+    // Why this exists: exec::static_thread_pool::schedule() walks the pool's own
+    // std::vectors (NUMA -> thread index). With _ITERATOR_DEBUG_LEVEL=2 every iterator
+    // registers itself in a container chain guarded by a per-CRT lock, and /MT gives
+    // each module its own CRT - a consumer compiling that code and the library that
+    // owns the pool would walk one chain under two locks (agent/README.md §7.2.3).
+    //
+    // A PoolHandle is just an index of a pool. schedule() returns a sender whose
+    // enqueue goes through Runtime::PoolBegin, compiled into this library, so the pool
+    // type never appears in the consumer. It satisfies stdexec::scheduler, so ex::on /
+    // starts_on / continues_on / when_all behave as with the concrete scheduler, and
+    // the pool backend (UTILPP_EXEC_POOL) can change without any caller noticing.
+    // =========================================================================
+    class PoolSender;
+
+    class PoolHandle final
+    {
+    public:
+        using scheduler_concept = stdexec::scheduler_tag;
+
+        PoolHandle() noexcept = default;
+        explicit constexpr PoolHandle(std::uint32_t InWhichPool) noexcept
+            : WhichPool(InWhichPool)
+        {
+        }
+
+        [[nodiscard]] auto schedule() const noexcept -> PoolSender;
+
+        // The pool this names, as a Runtime::FrameKind value. Only RT().Io() and
+        // RT().Cpu() construct a handle, so the numbering is not repeated here.
+        [[nodiscard]] constexpr std::uint32_t pool_kind() const noexcept { return WhichPool; }
+
+        bool operator==(const PoolHandle&) const = default;
+
+    private:
+        std::uint32_t WhichPool{ 0 };
+    };
+
+    class PoolSender final
+    {
+    public:
+        using sender_concept = stdexec::sender_tag;
+
+        explicit PoolSender(PoolHandle InHandle) noexcept : Handle(InHandle) {}
+
+        template <class Rcvr>
+        struct Op final
+        {
+            PoolHandle               H;
+            std::decay_t<Rcvr>       R;
+
+            static void OnValue(void* S) noexcept
+            {
+                stdexec::set_value(std::move(static_cast<Op*>(S)->R));
+            }
+
+            static void OnStopped(void* S) noexcept
+            {
+                stdexec::set_stopped(std::move(static_cast<Op*>(S)->R));
+            }
+
+            void start() noexcept
+            {
+                // 'this' is the operation's final address: start() runs after the
+                // parent moved the state into its own storage.
+                //
+                // Nothing may be written to *this afterwards. PoolBegin can complete
+                // the hop inline (shutting down), which resumes the awaiting
+                // coroutine on this stack - and that coroutine destroys this
+                // operation state before PoolBegin returns.
+                RT().PoolBegin(H.pool_kind(), ErasedDone{ this, &OnValue, &OnStopped });
+            }
+        };
+
+        template <class Rcvr>
+        [[nodiscard]] auto connect(Rcvr R) const -> Op<Rcvr>
+        {
+            return Op<Rcvr>{ Handle, std::move(R) };
+        }
+
+        // Answering this is what lets adapters (and get_completion_scheduler) see the
+        // hop as coming from a real scheduler.
+        //
+        // The vendored stdexec's scheduler concept (see __schedulers.hpp) does NOT
+        // currently require this to satisfy stdexec::scheduler<PoolHandle>, so removing
+        // it today compiles and passes tests. It is kept anyway because:
+        //   (a) every other stdexec scheduler sender (static_thread_pool.hpp:366,
+        //       thread_pool_base.hpp:835, run_loop.hpp, trampoline_scheduler.hpp,
+        //       windows_thread_pool.hpp:1376) advertises the same property, so omitting
+        //       it here would make PoolSender diverge from any real scheduler sender;
+        //   (b) it establishes the semantic invariant
+        //       get_completion_scheduler<set_value_t>(RT().Io().schedule()) == RT().Io(),
+        //       which future adaptors (or a tightened scheduler concept) may rely on;
+        //   (c) cost is a compile-time prop construction; no runtime overhead.
+        [[nodiscard]] auto get_env() const noexcept
+        {
+            return stdexec::prop<stdexec::get_completion_scheduler_t<stdexec::set_value_t>,
+                                 PoolHandle>{ stdexec::get_completion_scheduler<stdexec::set_value_t>,
+                                              Handle };
+        }
+
+        template <class RcvrEnv>
+        [[nodiscard]] static consteval auto get_completion_signatures() noexcept
+            -> stdexec::completion_signatures<stdexec::set_value_t(),
+                                              stdexec::set_stopped_t()>
+        {
+            return {};
+        }
+
+    private:
+        PoolHandle Handle;
+    };
+
+    inline auto PoolHandle::schedule() const noexcept -> PoolSender
+    {
+        return PoolSender{ *this };
+    }
+
+    inline PoolHandle Runtime::Io() noexcept
+    {
+        AssertStarted();
+        return PoolHandle{ static_cast<std::uint32_t>(FrameKind::Io) };
+    }
+
+    inline PoolHandle Runtime::Cpu() noexcept
+    {
+        AssertStarted();
+        return PoolHandle{ static_cast<std::uint32_t>(FrameKind::Cpu) };
+    }
+
+    // =========================================================================
+    // SerialHandle - shared ownership of a named serial stream
+    //
+    // Replaces handing out a raw scheduler that pointed into a context the runtime could
+    // destroy under it (ReleaseSerial erased the map entry immediately). A handle shares
+    // ownership: the single_thread_context lives until both the registry entry and every
+    // handle are gone. The handle only carries an opaque node pointer; all shared_ptr work
+    // is done in the runtime's module, so no shared_ptr is constructed/destroyed in a
+    // consumer (which would be a cross-CRT free under /MT).
+    // =========================================================================
+    class SerialHandle final
+    {
+    public:
+        using scheduler_concept = stdexec::scheduler_tag;
+
+        SerialHandle() noexcept = default;
+
+        SerialHandle(const SerialHandle& O) : Node(O.Node)
+        {
+            if (Node != nullptr) Runtime::SerialAddRef(Node);
+        }
+        SerialHandle(SerialHandle&& O) noexcept : Node(O.Node) { O.Node = nullptr; }
+
+        SerialHandle& operator=(const SerialHandle& O)
+        {
+            if (this != &O)
+            {
+                if (Node != nullptr) Runtime::SerialRelease(Node);
+                Node = O.Node;
+                if (Node != nullptr) Runtime::SerialAddRef(Node);
+            }
+            return *this;
+        }
+        SerialHandle& operator=(SerialHandle&& O) noexcept
+        {
+            if (this != &O)
+            {
+                if (Node != nullptr) Runtime::SerialRelease(Node);
+                Node = O.Node;
+                O.Node = nullptr;
+            }
+            return *this;
+        }
+
+        ~SerialHandle()
+        {
+            if (Node != nullptr) Runtime::SerialRelease(Node);
+        }
+
+        // schedule() must yield a SENDER (the concept's contract), so it delegates to the
+        // stream scheduler's own schedule(). The scheduler itself is built in the runtime's
+        // module, so a consumer never instantiates single_thread_context.
+        [[nodiscard]] auto schedule() const noexcept
+        {
+            return Runtime::SerialGetScheduler(Node).schedule();
+        }
+
+        // The underlying stream scheduler, for callers that want to pass it to a stdexec
+        // adaptor directly (some adaptor forms constrain on the concrete scheduler type).
+        [[nodiscard]] SerialScheduler scheduler() const noexcept
+        {
+            return Runtime::SerialGetScheduler(Node);
+        }
+
+        [[nodiscard]] bool valid() const noexcept { return Node != nullptr; }
+        explicit operator bool() const noexcept { return Node != nullptr; }
+
+        // Two handles are equal iff they name the same stream node.
+        bool operator==(const SerialHandle& O) const noexcept { return Node == O.Node; }
+
+    private:
+        friend class Runtime;
+        explicit SerialHandle(Runtime::SerialNode* N) noexcept : Node(N) {}
+        Runtime::SerialNode* Node{ nullptr };
+    };
 
 }  // namespace utilpp

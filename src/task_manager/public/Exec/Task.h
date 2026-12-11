@@ -37,10 +37,11 @@ namespace utilpp
     // which is what the rest of this runtime assumes.
     //
     // exec::task's default context is the sticky one, and it re-schedules the
-    // coroutine back to its starting scheduler after every await. That
-    // rescheduling is not safe here: with several tasks migrating between the
-    // pool and the main thread it corrupts the heap (MSVC's checked-iterator
-    // list). The no-affinity context does not reschedule at all.
+    // coroutine back to its starting scheduler after every await. That is not
+    // used here: the reschedule costs a cross-thread transfer the caller never
+    // asked for, and it keeps a reference to that scheduler alive across the
+    // await, which the shutdown sequence then has to account for
+    // (agent/README.md §7.2.3). The no-affinity context does not reschedule.
     // -------------------------------------------------------------------------
     template <class T>
     using Task = ::exec::basic_task<T, ::exec::__task::inline_task_context<T>>;
@@ -109,6 +110,12 @@ namespace utilpp
         SpawnOn(RT().Main(), std::forward<Sndr>(S), Context);
     }
 
+    // SpawnOn accepts RT().Main() / RT().Timer() / RT().Serial(name) and the pool
+    // handles below. RT().Io() / RT().Cpu() return a utilpp::PoolHandle, not the pool's
+    // own scheduler: the handle satisfies stdexec::scheduler while the pool's
+    // schedule() - and the std::vector bookkeeping it walks - stays compiled in this
+    // library, which is what makes it safe across a /MT module boundary
+    // (agent/README.md §7.2.3).
     template <class Sndr>
     void SpawnOnIo(Sndr&& S, const char* Context = "<anonymous>")
     {
@@ -120,6 +127,13 @@ namespace utilpp
     {
         SpawnOn(RT().Cpu(), std::forward<Sndr>(S), Context);
     }
+
+    // A task may also hop itself, which avoids one transfer at the start:
+    //
+    //     utilpp::Spawn([&]() -> utilpp::Task<void> {
+    //         co_await utilpp::RT().Switch(utilpp::Runtime::FrameKind::Io);
+    //         ...
+    //     }(), "io-work");
 
     // -------------------------------------------------------------------------
     // SpawnFuture - start and return an awaitable, cancellable future.

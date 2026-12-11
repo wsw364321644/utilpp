@@ -3,9 +3,15 @@
 // =============================================================================
 // MainScheduler - pollable main-thread scheduler (the only self-built scheduler).
 //
-// Pump()/PumpFor() run the items that were pending when the frame started, then
-// return (non-blocking), so the host keeps control of the frame loop. stdexec's
-// run_loop only offers a blocking run(), which cannot drive a per-frame pump.
+// Pump()/PumpFor() run AT MOST the number of items that were queued when the frame
+// started, then return (non-blocking), so the host keeps control of the frame loop.
+// The bound is a COUNT, not a frame-membership guarantee: Depth (a counter) and the queue
+// are independent, and the MPMC queue gives no global FIFO across producers, so with a
+// concurrent enqueue one new item may take a slot while an older one slips to the next
+// frame. That is fine for the frame's own waiter hand-off (Runtime::Tick drains the frame
+// waiters into this queue before Pump runs, so those were enqueued before the snapshot)
+// but is deliberately NOT a strict per-frame partition - nothing here pretends to be.
+// stdexec's run_loop only offers a blocking run(), which cannot drive a per-frame pump.
 //
 // Queue: moodycamel::ConcurrentQueue of item pointers - lock-free, and no
 // per-item allocation (the queue keeps the pointers in blocks it allocates

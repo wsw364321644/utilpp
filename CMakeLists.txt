@@ -26,6 +26,13 @@ option(UTILPP_ENABLE_ARCHIVE "enable archive" OFF)
 option(UTILPP_WITH_STATIC_LIBARCHIVE "use static libarchive" ON)
 option(UTILPP_DISABLE_INSTALL "disable installation" OFF)
 option(UTILPP_GEN_CODE "first-configure flag" OFF)
+option(UTILPP_BUILD_TESTS "build the Exec runtime test carriers (imports sentry-native)" OFF)
+set(UTILPP_EXEC_POOL "asio" CACHE STRING "Exec runtime pool backend: asio | static")
+set_property(CACHE UTILPP_EXEC_POOL PROPERTY STRINGS asio static)
+option(UTILPP_TEST_EXPOSE_POOL "hand the pool scheduler to consumers on the static backend; reproduces the cross-module fault, experiment only" OFF)
+if(NOT UTILPP_EXEC_POOL MATCHES "^(static|asio)$")
+	message(FATAL_ERROR "UTILPP_EXEC_POOL must be static or asio, got '${UTILPP_EXEC_POOL}'")
+endif()
 
 if(UTILPP_STATIC_CRT)
 	set(STATIC_CRT STATIC_CRT)
@@ -74,7 +81,7 @@ include(TargetImport)
 if(UTILPP_ENABLE_CPUID)
 	ImportProject(cpuid ${STATIC_CRT} STATIC ${SSH} TAG v0.8.0)
 endif()
-
+ImportProject(asio ${SSH} TAG asio-1-39-0)
 ImportProject(stdexec ${SSH} TAG origin/main)
 ImportProject(RapidJSON ${SSH} TAG origin/master)
 ImportProject(simdjson ${STATIC_CRT} ${SSH} TAG v4.2.4)
@@ -166,6 +173,15 @@ if(UTILPP_ENABLE_STEAM AND UTILPP_ENABLE_WEBSOCKET AND UTILPP_ENABLE_NET)
 	# )
 
 	add_subdirectory(src/steam_msg)
+endif()
+
+# The test carriers are the only utilpp consumer of sentry-native: a crash inside the
+# Exec runtime has to produce a minidump, because an exit code alone cannot tell a
+# clean teardown from one that only looked clean. The static-CRT cache variant is the
+# one utilpp links against under UTILPP_STATIC_CRT.
+if(UTILPP_BUILD_TESTS)
+	ImportProject(sentry ${STATIC_CRT} STATIC ${SSH} TAG 0.16.6)
+	add_subdirectory(src/task_manager_tests)
 endif()
 
 if(NOT UTILPP_DISABLE_INSTALL)

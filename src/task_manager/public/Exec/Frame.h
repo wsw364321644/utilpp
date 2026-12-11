@@ -35,7 +35,9 @@ namespace utilpp
 {
     class Runtime;
 
-    // Exported: static members (Next/AddCallback/...) are implemented in Frame.cpp.
+    // Exported: everything except AddCallback, which is a template so that the
+    // callback's Invoke/Destroy thunks are emitted in the caller's module and its
+    // heap allocates and frees the callable. AddCallbackErased is the out-of-line half.
     class TASK_MANAGER_EXPORT Frame
     {
     public:
@@ -155,10 +157,49 @@ namespace utilpp
         // ---------------------------------------------------------------------
         // A callable that owns its state. Move-only: capture a shared_ptr for
         // shared ownership, or move a unique_ptr in to transfer ownership.
-        using CallbackFn = std::move_only_function<void(float DeltaSeconds)>;
+        // A callback plus the thunks that run and free it.
+        //
+        // Why this is not a std::move_only_function: every module in a /MT build owns
+        // a *private* CRT heap. A type-erased callable allocates its target in whoever
+        // instantiates the erasure and frees it in whoever destroys the holder - so a
+        // callback created by the caller and stored in the library's table is freed
+        // into a heap that never saw the block. The debug heap notices much later and
+        // never says so: ITERATOR LIST CORRUPTED!, __acrt_first_block == header,
+        // HEAP CORRUPTION DETECTED, or a bare access violation.
+        //
+        // The erasure therefore happens in the caller. AddCallback is a template, so
+        // the two lambdas below are instantiated where the callback is registered:
+        // the new and the matching delete live in the same module, whichever it is.
+        // The library only ever calls through the pointers - it neither constructs nor
+        // destroys the pointee.
+        struct ErasedCallback
+        {
+            void* Self{ nullptr };
+            void (*Invoke)(void* Self, float DeltaSeconds) noexcept{ nullptr };
+            void (*Destroy)(void* Self) noexcept{ nullptr };
+        };
 
         // Returns an Id for RemoveCallback. Ids start at 1.
-        std::uint64_t AddCallback(CallbackFn Fn);
+        // Fn must be invocable as Fn(float DeltaSeconds) WITHOUT throwing, and movable.
+        // The Invoke thunk is noexcept, so a callback that may throw would terminate the
+        // process before any handler could run - that is rejected at compile time here
+        // rather than caught at run time. Route fallible work through Post()/a task, or
+        // wrap it so its call operator is noexcept.
+        template <class Fn>
+        std::uint64_t AddCallback(Fn F)
+        {
+            static_assert(std::is_nothrow_invocable_r_v<void, Fn&, float>,
+                          "frame callback must be invocable as void(float) noexcept");
+            ErasedCallback E{};
+            E.Self = new Fn(std::move(F));                 // caller's heap
+            E.Invoke = [](void* S, float Dt) noexcept {
+                (*static_cast<Fn*>(S))(Dt);
+            };
+            E.Destroy = [](void* S) noexcept {
+                delete static_cast<Fn*>(S);                // caller's heap
+            };
+            return AddCallbackErased(E);
+        }
 
         void RemoveCallback(std::uint64_t Id);
 
@@ -195,8 +236,17 @@ namespace utilpp
         // been woken with set_stopped.
         [[nodiscard]] bool IsStopped() const noexcept
         {
-            return Stopped.load(std::memory_order_acquire);
+            return Phase_.load(std::memory_order_acquire) != Phase::Running;
         }
+
+        // Explicit lifecycle: Running -> Stopping -> Stopped -> Destroyed.
+        // Stopping is the transient window inside Stop() (flag set, waiters being
+        // woken); IsStopped() treats anything past Running as stopped, which is the
+        // single source of truth the old `Stopped` bool was. The transitions and the
+        // per-phase entry rules are asserted (Debug only) - see the .cpp. A caller
+        // that reaches a *destroyed* frame is already violating the shared_ptr /
+        // driver ownership contract, so Destroyed is a tripwire, not a normal state.
+        enum class Phase : std::uint8_t { Running = 0, Stopping = 1, Stopped = 2, Destroyed = 3 };
 
         // True when the frame has something to do: a callback to run or a waiter
         // to wake. The pool driver uses it to skip idle advances.
@@ -249,7 +299,13 @@ namespace utilpp
 
         std::atomic<std::uint64_t> FrameCount{ 0 };
         std::atomic<float> DeltaSeconds{ 0.0f };
-        std::chrono::steady_clock::time_point LastAdvanceTime{};
+
+        // Time of the last advance, written by the advancing thread and read by
+        // LastTime() from any thread - so it is an atomic tick count, not a bare
+        // time_point (a plain read of the point while Advance writes it is a data
+        // race; MSVC would let LastTime() observe a torn value on 32-bit and is UB
+        // regardless). Stored as steady_clock::rep; reconstructed on read.
+        std::atomic<std::chrono::steady_clock::rep> LastAdvanceTimeRep{ 0 };
 
         // The deadline the next advance is due at (pool frames only; the chain
         // is driven by DelayToNextAdvance).
@@ -268,7 +324,15 @@ namespace utilpp
         // single consumer (the advancing thread). Posted into a lock-free queue, so
         // the list needs no lock; the waiters are taken in one go by the advance.
         moodycamel::ConcurrentQueue<Waiter*> PendingWaiters;
-        std::atomic_bool Stopped{ false };
+
+        // Lifecycle phase (see Phase above). Replaces the old atomic_bool Stopped;
+        // IsStopped() is derived from it so there is one source of truth.
+        std::atomic<Phase> Phase_{ Phase::Running };
+
+        [[nodiscard]] Phase CurrentPhase() const noexcept
+        {
+            return Phase_.load(std::memory_order_acquire);
+        }
 
         // Callback table: a single writer - the thread that advances the frame.
         //
@@ -279,12 +343,18 @@ namespace utilpp
         struct CallbackEntry
         {
             std::uint64_t Id{ 0 };
-            CallbackFn Fn;
+            ErasedCallback Fn;     // owned through Fn.Destroy, see AddCallback
             bool Enabled{ true };
         };
 
         // Posted by any thread, drained by the advancing thread: each item
         // applies one change to the table. Lock-free.
+        //
+        // A std::move_only_function is safe *here* because nothing about it crosses
+        // a module: these closures are created in Frame.cpp and destroyed in
+        // Frame.cpp, so they are allocated and freed by one heap. The callback
+        // itself is not - it arrives from the caller, which is why it comes in as an
+        // ErasedCallback instead.
         moodycamel::ConcurrentQueue<std::move_only_function<void()>> PendingCallbacks;
 
         // The table, owned by the advancing thread. Never shared.
@@ -299,6 +369,10 @@ namespace utilpp
         // Ids are handed out by the calling thread, so the caller knows the id
         // before the change is applied.
         std::atomic<std::uint64_t> NextCallbackId{ 1 };
+
+        // Out-of-line half of AddCallback: queues the handle into the table. It
+        // stores the value, so no caller-owned memory is created or freed here.
+        std::uint64_t AddCallbackErased(ErasedCallback Cb);
 
         // Drain the posted changes and apply them to the table. Only the
         // advancing thread calls this.
