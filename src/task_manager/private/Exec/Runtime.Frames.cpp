@@ -24,7 +24,7 @@ namespace utilpp
     // -------------------------------------------------------------------------
     void Runtime::Tick(float DeltaSeconds)
     {
-        if (!IsStarted() || ShuttingDown.load(std::memory_order_acquire))
+        if (!IsStarted() || State.load(std::memory_order_acquire) != ShutState::Running)
         {
             return;
         }
@@ -133,15 +133,8 @@ namespace utilpp
         }
     }
 
-    bool Runtime::WaitForDriversToIdle(std::chrono::milliseconds Budget) noexcept
+    void Runtime::WaitForDriversToIdle() noexcept
     {
-        const bool forever = Budget.count() <= 0;
-        // For the unbounded caller the deadline is never consulted (only nextHeartbeat
-        // drives the wait), so it is a far-but-non-overflowing sentinel.
-        const auto Deadline = forever
-            ? std::chrono::steady_clock::now() + std::chrono::hours{ 24 * 365 }
-            : std::chrono::steady_clock::now() + std::chrono::steady_clock::duration(Budget);
-
         std::unique_lock<std::mutex> Lock(DriverMtx);
         struct Registered
         {
@@ -163,30 +156,22 @@ namespace utilpp
 
         auto drained = [this] { return DriverInFlight.load(std::memory_order_acquire) == 0; };
 
-        // Re-check on every wake (the notify), and on a bounded tick so a wake-up that
-        // races the DriverWaiting store (the notifier read it as false just before this
-        // set it) costs at most one tick instead of hanging. The tick is a heartbeat for
-        // the log, not a poll loop - the normal exit is a notify. For a bounded caller the
-        // deadline is a hard stop: a hop that never completes must not hang the caller.
+        // Re-check on every wake (the notify), and on a once-a-second tick so a wake-up that
+        // races the DriverWaiting store (the notifier read it as false just before this set it)
+        // costs at most one tick instead of hanging. The tick is a heartbeat for the log, not a
+        // poll loop - the normal exit is the notify. Called only from Shutdown(), whose scope
+        // drain has already run while the workers are alive, so the handshake is bounded and
+        // always reaches zero; a task that never completes is a caller bug, not something to
+        // time out on.
         auto now = std::chrono::steady_clock::now();
         auto nextHeartbeat = now + std::chrono::seconds{ 1 };
         while (!drained())
         {
-            auto wake = nextHeartbeat;
-            if (!forever && Deadline < wake)
-            {
-                wake = Deadline;
-            }
-            DriverCv.wait_until(Lock, wake, drained);
+            DriverCv.wait_until(Lock, nextHeartbeat, drained);
             now = std::chrono::steady_clock::now();
-
             if (drained())
             {
                 break;
-            }
-            if (!forever && now >= Deadline)
-            {
-                return false;   // budget expired with a hop still in flight
             }
             if (now >= nextHeartbeat)
             {
@@ -196,7 +181,6 @@ namespace utilpp
                 nextHeartbeat = now + std::chrono::seconds{ 1 };
             }
         }
-        return true;
     }
 
     void Runtime::SchedulePoolFrameAdvance(std::shared_ptr<utilpp::Frame> F,
@@ -208,7 +192,7 @@ namespace utilpp
         // Never arm into a timer context that is gone, and never arm while the
         // runtime is shutting down: this is the only place the chain can extend
         // its own lifetime past a stop request.
-        if (TimerCtx == nullptr || ShuttingDown.load(std::memory_order_acquire))
+        if (TimerCtx == nullptr || State.load(std::memory_order_acquire) != ShutState::Running)
         {
             return;
         }
@@ -262,7 +246,7 @@ namespace utilpp
                        }
                    } Release{ Self };
 
-                  if (F->IsStopped() || Self->ShuttingDown.load(std::memory_order_acquire))
+                  if (F->IsStopped() || Self->State.load(std::memory_order_acquire) != ShutState::Running)
                   {
                       return;   // frame stopped, or the runtime is going away: no re-arm
                   }

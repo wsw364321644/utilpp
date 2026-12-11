@@ -128,6 +128,25 @@ namespace utilpp
         SpawnOn(RT().Cpu(), std::forward<Sndr>(S), Context);
     }
 
+    // ---------------------------------------------------------------------
+    // SpawnInto - start a task into a caller-owned exec::async_scope "group".
+    //
+    // Header template => `Group.spawn(...)` (and its op-state new/delete) are
+    // instantiated in the CALLER's module, so they stay in the caller's /MT heap.
+    // Register AFTER spawning: the on_empty watcher utilpp arms then connects with the
+    // task already active, so it observes a real empty - and the group auto-unregisters
+    // once drained; a later SpawnInto reuses/re-registers it. Shutdown drains still-
+    // registered groups before releasing the pools.
+    // ---------------------------------------------------------------------
+    template <class Sndr>
+    void Runtime::SpawnInto(AsyncScope& Group, Sndr&& S, const char* Context)
+    {
+        RT().Diag().RecordSpawned();
+        auto Guarded = detail::WithErrorPolicy(std::forward<Sndr>(S), Context);
+        Group.spawn(std::move(Guarded));
+        RT().RegisterGroup(Group);   // after spawn, so the watcher sees active work
+    }
+
     // A task may also hop itself, which avoids one transfer at the start:
     //
     //     utilpp::Spawn([&]() -> utilpp::Task<void> {

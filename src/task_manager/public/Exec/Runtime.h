@@ -98,9 +98,6 @@ namespace utilpp
         // Thread-name prefix.
         std::wstring ThreadNamePrefix{ L"utilpp" };
 
-        // Budget to wait for detached tasks during shutdown.
-        std::chrono::milliseconds ShutdownTimeout{ 3000 };
-
         // Per-frame main-thread pump budget. 0 = drain fully (Pump).
         std::chrono::steady_clock::duration MainPumpBudget{
             std::chrono::milliseconds{ 4 }
@@ -111,6 +108,10 @@ namespace utilpp
         // nothing to do is skipped, so an unused pool frame costs a timer tick.
         std::chrono::milliseconds IoFramePeriod{ 5 };
         std::chrono::milliseconds CpuFramePeriod{ 5 };
+
+        // Target frame rate for the built-in Runtime::Run() loop (0 -> 60). Run()
+        // drives RT().Tick(dt) at ~1/FpsTarget seconds until a shutdown is requested.
+        unsigned FpsTarget{ 60 };
     };
 
     // -------------------------------------------------------------------------
@@ -159,6 +160,17 @@ namespace utilpp
 
         // Ordered shutdown. Blocks until tasks complete or timeout.
         static void Shutdown();
+
+        // Ask Run() to stop as soon as it next checks the flag. Safe from any thread; it
+        // does NOT tear anything down (Run() performs Shutdown() when its loop exits).
+        static void RequestShutDown();
+
+        // Built-in main-thread frame loop: repeatedly Tick(dt) at ~Cfg.FpsTarget until
+        // a shutdown is requested, then run Shutdown(). Call after Init(), on the main thread.
+        // (Presentation / OS-message pumping stay the host's job; run them from a main
+        // frame callback or co_await Frame().Next()). Windows sleep granularity limits
+        // cadence precision; prefer vsync-driven hosts for tight timing.
+        static void Run();
 
         // Non-copyable / non-movable (holds async_scope / run_loop members).
         Runtime(const Runtime&) = delete;
@@ -401,6 +413,29 @@ namespace utilpp
             return Cfg;
         }
 
+        // =====================================================================
+        // Caller-managed task groups (cancellable sub-scopes)
+        //
+        // A caller owns an exec::async_scope and hands it here so the runtime
+        // tracks its lifetime and drains it at Shutdown before freeing the pools.
+        // Registration ref-counts per group, so N spawns into one group register
+        // once; it auto-unregisters when the group goes empty (armed by observing
+        // on_empty after a real empty->non-empty transition, so no register/
+        // unregister race); a later spawn into the same group reuses/re-registers
+        // it. The group object must outlive its registration (its dtor asserts
+        // async_scope is empty). request_stop on the group cancels at the next
+        // stop-checkpoint (a continues_on/schedule hop).
+        // =====================================================================
+        void RegisterGroup(AsyncScope& Group);
+        void UnregisterGroup(AsyncScope& Group);
+        [[nodiscard]] std::size_t DebugGroupCount() noexcept;
+
+        // Spawn `Sndr` into a caller-owned scope, tracked as above. Mirrors the
+        // global Spawn error policy. Defined in Task.h so scope.spawn is emitted
+        // in the caller's module (async_scope op-state new/delete stay /MT-local).
+        template <class Sndr>
+        void SpawnInto(AsyncScope& Group, Sndr&& SndrArg, const char* Context = "<anonymous>");
+
     private:
         // Unstarted instance; Init() creates the resources.
         Runtime();
@@ -422,22 +457,34 @@ namespace utilpp
         // Wake the waiters of every pool frame with set_stopped.
         void StopPoolFrames() noexcept;
 
-        // Wait until no pool-frame driver hop is in flight (DriverInFlight == 0).
-        // Budget.count() <= 0 waits indefinitely (the reliable primary path: Shutdown
-        // has already request_stop'd the scope and pumped main, so the count is bounded
-        // and the last body notifies). A positive budget returns false if it expires.
-        // Event-driven (no sampling); a once-a-second heartbeat is logged while waiting
-        // so a genuinely stuck frame callback is diagnosable rather than silent.
-        bool WaitForDriversToIdle(std::chrono::milliseconds Budget) noexcept;
+        // Wait until no pool-frame driver hop is in flight (DriverInFlight == 0). Called only
+        // from Shutdown(), which has already request_stop'd the scope and drained it while the
+        // workers are alive, so the count is bounded and the last body's ~Released notifies this.
+        // Event-driven (no sampling); a once-a-second heartbeat is logged while waiting so a
+        // genuinely stuck frame callback is diagnosable rather than silent. Waits until zero -
+        // a task that never completes is a caller bug, not something to time out on.
+        void WaitForDriversToIdle() noexcept;
 
         // Wait until no caller sits between passing its started/not-shutting check and
         // finishing the synchronous use of TaskScope / IoPool / CpuPool (PostErased,
-        // PoolBegin). A producer holds the count only across a non-blocking spawn, so this
-        // is a short bounded yield wait - unlike the handshake, no user callback runs while
-        // it is held. Closes the check-then-use race with Shutdown tearing those members
-        // down. Returns false if it times out (a producer wedged; then the caller must leak
-        // rather than destroy the shared resources).
-        bool WaitProducersIdle(std::chrono::milliseconds Budget) noexcept;
+        // PoolBegin). A producer holds the count only across a non-blocking spawn (no user
+        // callback runs while it is held), so this is a short yield spin that always reaches
+        // zero. Closes the check-then-use race with Shutdown tearing those members down.
+        void WaitProducersIdle() noexcept;
+
+        // Arm a one-shot on_empty observer for a caller group. Runs after the group has
+        // gone empty at least once since registration, so it only unregisters on a real
+        // empty->non-empty->empty cycle (no check-arm race). Non-blocking.
+        void ArmGroupEmptyWatcher(AsyncScope& Group);
+
+        // Drain every registered caller group: request_stop, then wait for on_empty, so no
+        // group work can hop onto the pools after Shutdown frees them. Called while the
+        // process (and its worker threads) are healthy, so the wait terminates.
+        void DrainGroups() noexcept;
+
+        // Observer callback: the group reported empty. Unregister if nothing is pending
+        // after this; otherwise (a spawn raced the empty) clear pending and re-arm.
+        void OnGroupSettled(AsyncScope& Group) noexcept;
 
         // Arm the next advance of a pool-hosted frame: the timer fires, then the
         // advance is scheduled onto the pool, so the frame's callbacks run on a
@@ -525,11 +572,30 @@ namespace utilpp
 
 
         std::atomic_bool Started{ false };
-        std::atomic_bool ShuttingDown{ false };
+
+        // Monotonic shutdown state: Running -> Requested -> Started. Producers/drivers check
+        // `State != Running` (reject new work, stop re-arming) as soon as a shutdown is
+        // requested. Run() loops while `State == Running`. RequestShutDown() only promotes
+        // Running->Requested; Shutdown()/~Runtime move it to Started, and only the call that
+        // performs that transition runs the teardown (exchange == Started -> already done).
+        enum class ShutState : std::uint8_t { Running = 0, Requested = 1, Started = 2 };
+        std::atomic<ShutState> State{ ShutState::Running };
 
         // Producers currently between their guard check and finishing the synchronous use
         // of TaskScope / IoPool / CpuPool. See WaitProducersIdle.
         std::atomic<unsigned> ActiveProducers{ 0 };
+
+        // Caller-managed groups: raw scope pointers owned by callers, tracked for
+        // Shutdown draining. GroupRefs counts outstanding Register calls per group so
+        // N spawns register once and it auto-unregisters when that count hits zero.
+        // Caller-managed groups. Presence in the map == registered for Shutdown.
+        // The bool is `pending`: a group stays registered until an on_empty observer,
+        // connected when its active count was already >0, confirms it actually went
+        // empty (a connect that saw it empty re-arms instead) -> covers a spawn that
+        // raced with an earlier observer's empty event, so it can never be left
+        // active-but-unregistered.
+        std::mutex GroupsMtx;
+        std::unordered_map<AsyncScope*, bool> GroupPending;
     };
 
     [[nodiscard]] inline Runtime& RT() noexcept

@@ -221,11 +221,11 @@ namespace
                             std::chrono::steady_clock::now() - Begin).count();
         crash_reporting::Shutdown();
 
-        // The pass criterion is the drain time. A stranded waiter keeps a task alive,
-        // so Shutdown burns its whole Cfg.ShutdownTimeout waiting for a scope that can
-        // never empty; after it gives up, step 5 destroys the scope and with it the
-        // suspended frames - which is why the counters alone cannot detect the hole.
-        const bool Drained = Ms < 700;   // Cfg.ShutdownTimeout is 2000 ms
+        // The pass criterion is the drain time. Shutdown() drains unbounded, so a stranded
+        // waiter (a task kept alive by a frame waiter that can never be woken) would block
+        // here forever instead of returning - the harness flags that as HUNG. Ms < 700 asserts
+        // the normal path: the scope actually empties quickly (no stranded waiter leak).
+        const bool Drained = Ms < 700;
         const bool HeapOk = _CrtCheckMemory() != 0;
         std::printf("[race] mode=5 tasks=%d done=%d completed=%d ticks=%d shutdown_ms=%lld heap=%s\n",
                     Tasks, Done.load(std::memory_order_relaxed),
@@ -283,9 +283,9 @@ namespace
         return (Got == Tasks && HeapOk) ? 0 : 1;
     }
 
-    // Mode 9: the handshake wait has no timeout. A frame callback that runs longer than
-    // Cfg.ShutdownTimeout must still be finished before the timer context and the pools
-    // are destroyed - waiting is correct, destroying under it would be a use-after-free.
+    // Mode 9: Shutdown's drain is unbounded (no timeout). A frame callback that runs for a
+    // long time must still finish before the timer context and the pools are destroyed -
+    // waiting is correct on this path; destroying under a live callback would be a use-after-free.
     int SlowCallbackRace(int SleepMs)
     {
         std::atomic_int Calls{ 0 };
@@ -305,8 +305,8 @@ namespace
 
         const bool HeapOk = _CrtCheckMemory() != 0;
         const int Called = Calls.load(std::memory_order_relaxed);
-        // Passed when Shutdown waited out the in-flight callback (it slept longer than
-        // the 2000 ms timeout budget that step 3 uses) and nothing was damaged.
+        // Passed when Shutdown waited out the in-flight callback (it slept longer than the
+        // check threshold) and nothing was damaged - proving Shutdown drains unboundedly.
         const bool Waited = Ms > 1500;
         std::printf("[race] mode=9 sleep=%d calls=%d shutdown_ms=%lld heap=%s waited=%d\n",
                     SleepMs, Called, static_cast<long long>(Ms),
@@ -489,8 +489,153 @@ namespace
     //       debug-iterator lock is a CRT global, so a container reached from both
     //       sides is guarded by two locks. Mode 4 is what separates that from any
     //       other explanation.
+    // Mode 13: caller group register / auto-unregister-on-empty / reuse, and Shutdown
+    // draining a still-busy group. Exercises cross-module exec::async_scope + its
+    // std::mutex/on_empty under /MT (this exe + task_managerd.dll are separate CRTs).
+    int GroupRace(int Rounds)
+    {
+        int fails = 0;
+        auto& R = utilpp::RT();
+
+        for (int r = 0; r < Rounds; ++r)
+        {
+            utilpp::AsyncScope grp;
+            std::atomic<int> started{ 0 };
+            std::atomic<bool> gate{ false };
+
+            // Park 6 tasks so the registration is provably 1 at the check (a fast task
+            // would otherwise complete and auto-unregister before we look).
+            for (int i = 0; i < 6; ++i)
+            {
+                R.SpawnInto(grp,
+                    [&]() -> utilpp::Task<void> {
+                        co_await (stdexec::just() | stdexec::continues_on(utilpp::RT().Cpu()));
+                        ++started;
+                        while (!gate.load(std::memory_order_acquire))
+                            std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+                        co_await (stdexec::just() | stdexec::continues_on(utilpp::RT().Io()));
+                        ++started;
+                    }(),
+                    "g");
+            }
+            if (R.DebugGroupCount() != 1)
+            {
+                std::printf("[race] mode=13 reg count=%zu started=%d\n",
+                            R.DebugGroupCount(), started.load());
+                ++fails;
+            }
+
+            gate.store(true, std::memory_order_release);
+            stdexec::sync_wait(grp.on_empty());      // caller-side on_empty (cross-module)
+            bool zeroed = false;
+            for (int i = 0; i < 1000 && !zeroed; ++i)
+            {
+                zeroed = (R.DebugGroupCount() == 0);
+                if (!zeroed)
+                    std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+            }
+            if (!zeroed)
+            {
+                std::printf("[race] mode=13 autounreg count=%zu\n", R.DebugGroupCount());
+                ++fails;
+            }
+
+            // Reuse the same scope: park one task, verify re-registered, run, verify unregistered.
+            std::atomic<int> ran2{ 0 };
+            std::atomic<bool> gate2{ false };
+            R.SpawnInto(grp,
+                [&]() -> utilpp::Task<void> {
+                    co_await (stdexec::just() | stdexec::continues_on(utilpp::RT().Cpu()));
+                    while (!gate2.load(std::memory_order_acquire))
+                        std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+                    ++ran2;
+                }(),
+                "g-reuse");
+            if (R.DebugGroupCount() != 1)
+            {
+                std::printf("[race] mode=13 reuse count=%zu\n", R.DebugGroupCount());
+                ++fails;
+            }
+            gate2.store(true, std::memory_order_release);
+            stdexec::sync_wait(grp.on_empty());
+            for (int i = 0; i < 1000 && R.DebugGroupCount() != 0; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds{ 1 });
+            if (R.DebugGroupCount() != 0)
+            {
+                std::printf("[race] mode=13 reuse unreg=%zu\n", R.DebugGroupCount());
+                ++fails;
+            }
+            if (ran2.load() != 1)
+            {
+                std::printf("[race] mode=13 reuse ran2=%d\n", ran2.load());
+                ++fails;
+            }
+        }
+
+        const bool HeapOk = _CrtCheckMemory() != 0;
+
+        // Shutdown with a live, registered group: DrainGroups must complete before the
+        // pools are freed. No crash / heap damage / hang (no dump) = pass.
+        auto grp = std::make_shared<utilpp::AsyncScope>();
+        std::atomic<int> hit{ 0 };
+        utilpp::RT().SpawnInto(*grp,
+            [grp, &hit]() -> utilpp::Task<void> {
+                co_await (stdexec::just() | stdexec::continues_on(utilpp::RT().Io()));
+                ++hit;
+                co_await (stdexec::just() | stdexec::continues_on(utilpp::RT().Io()));
+                ++hit;
+            }(),
+            "g-shutdown");
+        std::this_thread::sleep_for(std::chrono::milliseconds{ 5 });
+        utilpp::Runtime::Shutdown();
+        crash_reporting::Shutdown();
+
+        const bool Ok = (fails == 0 && HeapOk);
+        std::printf("[race] mode=13 rounds=%d shutdown-hit=%d heap=%s fails=%d %s\n",
+                    Rounds, hit.load(), HeapOk ? "OK" : "DAMAGED", fails,
+                    Ok ? "RACE_OK" : "RACE_FAIL");
+        std::fflush(stdout);
+        return Ok ? 0 : 1;
+    }
+
+    // Mode 14: built-in Run() loop driven at Cfg.FpsTarget, stopped by a cross-thread
+    // RequestShutDown(); verifies the loop advanced frames and Run() then tore down.
+    int RunLoopTest(int MsToRun)
+    {
+        std::atomic<int> frames{ 0 };
+        utilpp::RT().Frame().AddCallback(
+            [&frames](float) noexcept { frames.fetch_add(1, std::memory_order_relaxed); });
+
+        std::thread stopper([MsToRun] {
+            std::this_thread::sleep_for(std::chrono::milliseconds{ MsToRun });
+            utilpp::Runtime::RequestShutDown();
+        });
+
+        utilpp::Runtime::Run();          // blocks until a shutdown is requested, then Shutdown()
+        stopper.join();
+
+        const int F = frames.load(std::memory_order_relaxed);
+        const bool HeapOk = _CrtCheckMemory() != 0;
+        // Expect roughly FpsTarget frames in MsToRun; allow generous slack (sleep granularity).
+        const bool Plausible = (F >= 1) && (F <= 60 + (MsToRun / 5) + 20);
+        std::printf("[race] mode=14 ms=%d frames=%d heap=%s %s\n",
+                    MsToRun, F, HeapOk ? "OK" : "DAMAGED",
+                    (Plausible && HeapOk) ? "RACE_OK" : "RACE_FAIL");
+        std::fflush(stdout);
+        crash_reporting::Shutdown();
+        return (Plausible && HeapOk) ? 0 : 1;
+    }
+
     int Race(int Mode, int Waiters, int Loops = 4000)
     {
+        if (Mode == 14)
+        {
+            return RunLoopTest(Waiters == 32 ? 300 : Waiters);
+        }
+        if (Mode == 13)
+        {
+            return GroupRace(Waiters == 32 ? 20 : Waiters);
+        }
         if (Mode == 8)
         {
             return InlineCompletionRace(Waiters, Loops == 4000 ? 500 : Loops);
@@ -678,7 +823,6 @@ int main(int argc, char** argv)
     Cfg.IoThreads = 2;
     Cfg.CpuThreads = 2;
     Cfg.NameThreads = true;
-    Cfg.ShutdownTimeout = std::chrono::milliseconds{ 2000 };
     Cfg.IoFramePeriod = std::chrono::milliseconds{ 5 };
     Cfg.CpuFramePeriod = std::chrono::milliseconds{ 5 };
 

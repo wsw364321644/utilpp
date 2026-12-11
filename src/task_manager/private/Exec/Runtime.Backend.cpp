@@ -100,11 +100,11 @@ namespace utilpp
     {
         // Announce as a producer BEFORE reading the flags (seq_cst on both sides pairs
         // with Shutdown's seq_cst exchange + WaitProducersIdle), so Shutdown either sees
-        // this count and waits, or this read sees ShuttingDown and backs off. Holding it
+        // this count and waits, or this read sees State != Running and backs off. Holding it
         // across the TaskScope->spawn below is what prevents the check-then-use race.
         ActiveProducers.fetch_add(1, std::memory_order_seq_cst);
         if (Work.Invoke == nullptr || !IsStarted()
-            || ShuttingDown.load(std::memory_order_seq_cst))
+            || State.load(std::memory_order_seq_cst) != ShutState::Running)
         {
             ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
             if (Work.Destroy != nullptr)
@@ -175,7 +175,7 @@ namespace utilpp
 
         ActiveProducers.fetch_add(1, std::memory_order_seq_cst);
         if (Done.SetValue == nullptr || !IsStarted()
-            || ShuttingDown.load(std::memory_order_seq_cst))
+            || State.load(std::memory_order_seq_cst) != ShutState::Running)
         {
             ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
             if (Done.SetStopped != nullptr)

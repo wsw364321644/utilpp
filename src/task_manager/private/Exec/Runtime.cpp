@@ -8,11 +8,13 @@
 #include <stdexec/execution.hpp>
 
 #include <LoggerHelper.h>
+#include <TimeRecorder.h>
 
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <memory>
+#include <vector>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -115,109 +117,70 @@ namespace utilpp
 
     Runtime::~Runtime()
     {
-        // Full teardown, in the same order as Shutdown(): this covers the case
-        // where Shutdown() was never called. Every step is a no-op when
-        // Shutdown() already ran (the members are empty then).
+        // Never-called-Shutdown() fallback. Debugger-verified: by the time this runs the OS
+        // has already terminated every other thread (liveThreads == 1 during process detach),
+        // so NOTHING can run a pending completion - waiting for a producer/handshake drain here
+        // would block forever and could never succeed. There is no timeout worth configuring.
         //
-        // The pools ARE destroyed here - but only after every producer is gone:
-        // frames stopped and their waiters woken, the task scope released while
-        // the pools are alive, the driver handshake drained, the timer thread
-        // joined (armed timers complete with set_stopped), then the pool
-        // dispatch contexts released, then the pools. Destroying a pool while an
-        // outside thread may still enqueue into it is a use-after-free (the
-        // destructor only joins the pool's own workers), and so is destroying the
-        // scheduler a driver's dispatch context points at while that driver is
-        // still inside a tick body - which is why the schedulers outlive the
-        // handshake wait below.
-        // Reuse Shutdown's precondition, not just its order. Shutdown sets ShuttingDown
-        // before it drains the handshake; that flag is what makes SchedulePoolFrameAdvance
-        // refuse to re-arm, so the in-flight tick body is the last one and the count can
-        // reach zero. Without it, a driver body that entered before the frames were
-        // stopped re-arms, and WaitForDriversToIdle - which now waits indefinitely, by
-        // design - never returns. (This is the never-called-Shutdown() path.)
-        ShuttingDown.store(true, std::memory_order_seq_cst);
+        // The instance itself is intentionally leaked by the singleton (never deleted), so
+        // leaking these resources is safe: an orphaned coroutine or a live handle still points
+        // at memory that stays valid until process exit, and the OS reclaims everything then.
+        // Hence: do not wait and do not join; release (leak) every resource whose destructor
+        // would join a dead thread or block on a stranded task. For a graceful, deterministic
+        // teardown call Runtime::Shutdown() before main returns.
+        const bool gracefulAlreadyRan = (IoPool == nullptr);   // Shutdown() nulls these
 
-        // Same producer-window close as Shutdown: no caller may sit between its guard and
-        // its use of TaskScope / pools when we start freeing them.
-        const bool producersIdle = WaitProducersIdle(Cfg.ShutdownTimeout);
+        State.store(ShutState::Started, std::memory_order_seq_cst);
 
+        // Frames have no thread to join; ~Frame applies any still-pending callback through its
+        // caller-owned Destroy thunk. Pools are still valid at this point (leaked, not freed),
+        // so a callback that dispatches onto a pool is harmless - it simply never runs.
         StopPoolFrames();
         IoFrameState.reset();
         CpuFrameState.reset();
-
         if (FrameState)
         {
-            FrameState.reset();          // Frame dtor: Stop()
+            FrameState.reset();
         }
 
+        // Leak the threaded / possibly-stranded resources instead of destroying them.
         if (TaskScope)
         {
-            if (producersIdle)
-            {
-                TaskScope.reset();       // exit cleanups run while pools are alive
-            }
-            else
-            {
-                TaskScope.release();     // a producer may still be spawning into it
-            }
+            TaskScope.release();     // ~async_scope would wait on a completion no thread will run
         }
-
-        // No driver may arm a timer into a context that is about to die, and no driver
-        // may dispatch through a scheduler that is about to die. This fallback path (the
-        // app never called Shutdown) waits BOUNDED: unlike Shutdown it has not drained a
-        // stopped scope, so a hop can be stuck with no pool completion. If the handshake
-        // does not drain, destroying the timer/pools would be a use-after-free - and with
-        // AeDebug that surfaces as a dialog, not a clean exit - so they are intentionally
-        // LEAKED instead. At process exit the OS reclaims them; a leaked pool is harmless,
-        // a destroyed-under-use one is a crash. (review #4/#5)
-        const bool drained = WaitForDriversToIdle(Cfg.ShutdownTimeout);
-        const bool resourcesSafe = drained && producersIdle;
-
-        if (resourcesSafe)
+        IoFrameSched.reset();        // plain handles into the (leaked) pools
+        CpuFrameSched.reset();
+        if (IoPool)
         {
-            if (TimerCtx)
-            {
-                TimerCtx.reset();            // joins the timer thread
-            }
-            IoFrameSched.reset();
-            CpuFrameSched.reset();
-            IoPool.reset();                  // joins the workers, frees the bookkeeping
-            CpuPool.reset();
+            IoPool.release();        // ~pool joins dead workers
         }
-        else
+        if (CpuPool)
         {
-            SIMPLELOG_LOGGER_WARN("exec",
-                                  "~Runtime: driver handshake did not drain ({} in flight) at "
-                                  "static destruction. Root cause (debugger-verified): ~Runtime "
-                                  "runs during process termination, after ExitProcess has already "
-                                  "terminated every other thread (the process has liveThreads=1 "
-                                  "here) - so the pool workers and timer thread no longer exist to "
-                                  "run a straggler hop's RAII decrement. Leaving timer/pools alive "
-                                  "instead of destroying under use is the only correct behaviour: "
-                                  "waiting here can NEVER complete. Call Runtime::Shutdown() before "
-                                  "main returns to drain reliably.",
-                                  DriverInFlight.load(std::memory_order_acquire));
-            // Deliberately no reset: leak the still-referenced execution resources.
-            TimerCtx.release();
-            IoPool.release();
             CpuPool.release();
-            IoFrameSched.reset();            // just handles into the (leaked) pools
-            CpuFrameSched.reset();
+        }
+        if (TimerCtx)
+        {
+            TimerCtx.release();      // ~timed_thread_context joins the dead timer thread
         }
 
+        // Leak the serial registry: SerialRelease could reach ~single_thread_context, which
+        // joins a dead serial thread. Handles alive elsewhere keep their own node (shared)
+        // alive; none of it is freed here, all of it is reclaimed at exit.
         {
             std::lock_guard<std::mutex> Lock(SerialMtx);
-            // Drop the registry reference for each stream. A node whose handles are still
-            // alive survives until they let go (its ~single_thread_context joins the thread
-            // then); with no handles, this frees it here.
-            for (auto& Entry : Serials)
-            {
-                SerialRelease(Entry.second);
-            }
             Serials.clear();
         }
 
         MainLoop.RequestStop();
+
+        if (!gracefulAlreadyRan)
+        {
+            SIMPLELOG_LOGGER_WARN("exec",
+                                  "~Runtime: Shutdown() was never called; pools/timer/scope/serials "
+                                  "leaked on purpose instead of joined (worker threads are already "
+                                  "gone at process exit). Call Runtime::Shutdown() before main returns "
+                                  "for a graceful teardown.");
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -232,27 +195,15 @@ namespace utilpp
     // tasks awaiting a main-thread continuation would deadlock. Instead observe
     // when_empty via start_detached and a heap flag (safe even if this returns early).
     // -------------------------------------------------------------------------
-    bool Runtime::WaitProducersIdle(std::chrono::milliseconds Budget) noexcept
+    void Runtime::WaitProducersIdle() noexcept
     {
-        // A producer holds the count only across a non-blocking spawn (no user code), so a
-        // short yield spin is bounded and cheap - unlike the driver handshake, which can
-        // legitimately run a frame callback and therefore uses a condition variable.
-        // Budget <= 0 means wait until truly idle: on the healthy Shutdown() path a producer
-        // always returns to zero (its window is enqueue-only), so this is effectively instant.
-        const bool forever = Budget.count() <= 0;
-        // Avoid time_point::max() - the windows.h max() macro is active in this TU.
-        const auto Deadline = forever
-            ? std::chrono::steady_clock::now() + std::chrono::hours{ 24 * 365 }
-            : std::chrono::steady_clock::now() + Budget;
+        // A producer holds the count only across a non-blocking spawn (no user code), so this
+        // yield spin always reaches zero quickly - unlike the driver handshake, which can run
+        // a frame callback and therefore uses a condition variable. Called only from Shutdown().
         while (ActiveProducers.load(std::memory_order_seq_cst) != 0)
         {
-            if (!forever && std::chrono::steady_clock::now() >= Deadline)
-            {
-                return false;
-            }
             std::this_thread::yield();
         }
-        return true;
     }
 
     void Runtime::Shutdown()
@@ -269,18 +220,22 @@ namespace utilpp
             return;
         }
 
-        // Idempotent: shutdown runs once.
-        if (Self.ShuttingDown.exchange(true, std::memory_order_seq_cst))
+        // Request the barrier (reject new producers, stop driver re-arm) and run the teardown
+        // exactly once: only the call that moves State to Started proceeds. RequestShutDown()
+        // leaves State at Requested, so Run()'s exit Shutdown() still performs the teardown
+        // (prev == Requested), while a duplicate Shutdown() sees prev == Started and returns.
+        const auto Prev = Self.State.exchange(ShutState::Started, std::memory_order_seq_cst);
+        if (Prev == ShutState::Started)
         {
             return;
         }
 
         // Close the check-then-use race BEFORE touching any shared member. A producer
-        // (Post/PoolBegin) that already passed its `ShuttingDown` check is still about to
+        // (Post/PoolBegin) that already passed its `State != Running` check is still about to
         // call TaskScope->spawn / pool->get_scheduler(); destroying those under it is the
         // use-after-free that --race 12 hung on. The seq_cst exchange above plus the
         // producer's seq_cst increment form the handshake: every producer is either
-        // counted here or will observe ShuttingDown and back off.
+        // counted here or will observe State != Running and back off.
         //
         // Shutdown() is the SUPPORTED teardown path (the app calls it while the process and
         // all pool workers are healthy), so it waits UNBOUNDED: a producer window is
@@ -291,7 +246,7 @@ namespace utilpp
         // bug, not something the runtime should paper over by leaking its pools. ~Runtime (the
         // unsupported "never called Shutdown()" path, where workers may already be stopped)
         // keeps the bounded wait + safe-leak instead.
-        Self.WaitProducersIdle(std::chrono::milliseconds{ 0 });
+        Self.WaitProducersIdle();
 
         // 1. stop the frame signal
         if (Self.FrameState)
@@ -349,13 +304,20 @@ namespace utilpp
         //    and the scope is empty.
         Self.TaskScope.reset();
 
+        // 5b. Drain caller-managed groups BEFORE releasing the frames, joining the timer and
+        //     freeing the pools: group tasks may hop onto Io/Cpu/Main via RT().Switch /
+        //     continues_on, so every resource they touch must still be alive here. Blocks
+        //     until each group is empty (a non-terminating group task is caller misuse, same
+        //     contract as the main-scope drain above).
+        Self.DrainGroups();
+
         // 6. Let every in-flight driver body finish, then stop the timer context.
         //    UNBOUNDED on this path: once StopPoolFrames() set the frames stopped, each
-        //    remaining hop's body returns at the `IsStopped() || ShuttingDown` guard BEFORE
+        //    remaining hop's body returns at the `IsStopped() || State != Running` guard BEFORE
         //    running any user callback, so it cannot block - a live worker finishes it the
         //    instant it is dequeued, and the count reaches zero. (The bounded+leak variant
         //    lives in ~Runtime, for the case where the workers are no longer running at all.)
-        Self.WaitForDriversToIdle(std::chrono::milliseconds{ 0 });
+        Self.WaitForDriversToIdle();
 
         // 6b. Release the frames while every resource a leftover waiter could be dispatched
         //     onto is still alive: ~Frame runs Stop() (no-op) and applies any change still
@@ -398,22 +360,156 @@ namespace utilpp
         }
 
 
-        // 4. timeout report
-        if (!EmptyFlag->load(std::memory_order_acquire))
-        {
-            SIMPLELOG_LOGGER_WARN("exec",
-                                  "Runtime::Shutdown timed out after {}ms; some detached tasks "
-                                  "did not finish and will be abandoned",
-                                  static_cast<long long>(Self.Cfg.ShutdownTimeout.count()));
-        }
-        else
-        {
-            SIMPLELOG_LOGGER_INFO("exec", "Runtime::Shutdown completed cleanly");
-        }
+        // The scope drain above is unbounded, so reaching here means the scope is empty -
+        // a task that never completes would have blocked here indefinitely (a caller bug,
+        // not something to time out on).
+        SIMPLELOG_LOGGER_INFO("exec", "Runtime::Shutdown completed cleanly");
 
         // The instance itself is destroyed at process exit via the singleton
         // (pools/timer join then). Not reset here, so later Get() calls stay valid.
     }
 
+    void Runtime::RequestShutDown()
+    {
+        const auto Ptr = TClassSingletonHelper<Runtime>::AtomicPtr.load(std::memory_order_acquire);
+        if (Ptr)
+        {
+            // Only promote Running -> Requested; never demote a Started teardown.
+            auto Expected = ShutState::Running;
+            Ptr->State.compare_exchange_strong(Expected, ShutState::Requested,
+                                               std::memory_order_seq_cst);
+        }
+    }
+
+    void Runtime::Run()
+    {
+        const auto Ptr = TClassSingletonHelper<Runtime>::AtomicPtr.load(std::memory_order_acquire);
+        if (!Ptr)
+        {
+            return;
+        }
+        Runtime& Self = *Ptr;
+        if (!Self.IsStarted())
+        {
+            return;
+        }
+
+        const unsigned Fps = Self.Cfg.FpsTarget ? Self.Cfg.FpsTarget : 60u;
+        ::FRateLimiter Frame{
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / static_cast<double>(Fps))) };
+
+        while (Self.State.load(std::memory_order_acquire) == ShutState::Running)
+        {
+            const float Dt = Frame.Tick();   // real seconds since the previous tick
+            Self.Tick(Dt);                   // advance main frame + pump main work
+            Frame.Wait();                     // sleep to the next deadline (overrun: no catch-up)
+        }
+
+        Shutdown();                           // loop exited on request -> teardown
+    }
+
+    // -------------------------------------------------------------------------
+    // Caller-managed groups (auto register / unregister-on-empty / reuse)
+    // -------------------------------------------------------------------------
+    void Runtime::ArmGroupEmptyWatcher(AsyncScope& Group)
+    {
+        ::exec::start_detached(Group.on_empty() | stdexec::then([&Group]() noexcept {
+            Runtime::Get().OnGroupSettled(Group);
+        }));
+    }
+
+    void Runtime::RegisterGroup(AsyncScope& Group)
+    {
+        bool arm;
+        {
+            std::lock_guard<std::mutex> Lock(GroupsMtx);
+            auto it = GroupPending.find(&Group);
+            if (it == GroupPending.end())
+            {
+                GroupPending.emplace(&Group, true);
+                arm = true;               // newly registered -> arm a watcher
+            }
+            else
+            {
+                it->second = true;        // work added since the last empty -> the pending
+                arm = false;              // watcher must re-arm, not unregister
+            }
+        }
+        if (arm)
+        {
+            ArmGroupEmptyWatcher(Group);
+        }
+    }
+
+    void Runtime::UnregisterGroup(AsyncScope& Group)
+    {
+        std::lock_guard<std::mutex> Lock(GroupsMtx);
+        GroupPending.erase(&Group);
+    }
+
+    std::size_t Runtime::DebugGroupCount() noexcept
+    {
+        std::lock_guard<std::mutex> Lock(GroupsMtx);
+        return GroupPending.size();
+    }
+
+    void Runtime::OnGroupSettled(AsyncScope& Group) noexcept
+    {
+        bool rearm = false;
+        {
+            std::lock_guard<std::mutex> Lock(GroupsMtx);
+            auto it = GroupPending.find(&Group);
+            if (it == GroupPending.end())
+            {
+                return;   // already gone (re-registered elsewhere / shutting down)
+            }
+            // Once Shutdown started, DrainGroups waits authoritatively; stop re-arming so
+            // the on_empty observer cannot self-perpetuate and deadlock that wait.
+            if (State.load(std::memory_order_acquire) != ShutState::Running)
+            {
+                GroupPending.erase(it);
+                return;
+            }
+            if (it->second)
+            {
+                it->second = false;               // a spawn raced this empty: keep it and
+                rearm = true;                     // re-arm so the next empty can unregister
+            }
+            else
+            {
+                GroupPending.erase(it);           // clean empty -> unregister; a later spawn
+            }                                   // re-registers (reuse)
+        }
+        if (rearm)
+        {
+            ArmGroupEmptyWatcher(Group);
+        }
+    }
+
+    void Runtime::DrainGroups() noexcept
+    {
+        // Take a snapshot and clear the registry; observers see State != Running and go dormant.
+        std::vector<AsyncScope*> snapshot;
+        {
+            std::lock_guard<std::mutex> Lock(GroupsMtx);
+            snapshot.reserve(GroupPending.size());
+            for (auto& Entry : GroupPending)
+            {
+                snapshot.push_back(Entry.first);
+            }
+            GroupPending.clear();
+        }
+
+        // Drain before ~async_scope, while the pool workers are still alive, so group work
+        // running RT().Switch(Io/Cpu) onto the pools still has a live worker and never races
+        // pool teardown. A never-terminating task here blocks forever = caller bug (same
+        // contract as the main-scope drain).
+        for (AsyncScope* G : snapshot)
+        {
+            G->request_stop();
+            stdexec::sync_wait(G->on_empty());
+        }
+    }
 
 }  // namespace utilpp
