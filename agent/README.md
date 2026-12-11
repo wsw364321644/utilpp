@@ -676,17 +676,21 @@ different guarantees by design**:
 when both its bounded producer wait and handshake wait succeeded, otherwise it leaks those resources.
 `Timer()` after `Shutdown()` is an assertion failure, not a fallback.
 
-**Why `~Runtime()` alone cannot guarantee the drain (the reason `Shutdown()` is mandatory).** With the
-unbounded `Shutdown()` path there is nothing left to time out, but `~Runtime()` (static destruction) can still
-find `DriverInFlight` stuck at 1–3. That is not a defect in the drain logic: the handshake `-1` is
-unconditional RAII on pool-body entry, so a stuck `+1` means a body that `continues_on(Pool)` enqueued was
-never run. Instrumenting the DLL (`armed`/`entered`/`left` counters plus a sentinel posted independently onto
-each pool) shows that once CRT static destruction is underway the pool stops executing *any* work — the
-sentinel never runs within 3 s. The same workload that calls `Shutdown()` while `main` and the workers are
-healthy drains **10/10** (`exec_smoke --rawexit-sd`, `armed==entered==left`). So the contract stands: **call
-`Shutdown()` before returning from `main`**; do not rely on `~Runtime()` driving pool work during teardown.
-`armed/entered/left` are logged on the `~Runtime()` leak branch so a genuine hang (worker stuck *inside* a
-body, `entered > left`) is distinguishable from a frozen pool (`armed > entered`).
+**Why `~Runtime()` alone cannot guarantee the drain — the exact, debugger-confirmed reason `Shutdown()` is
+mandatory.** With the unbounded `Shutdown()` path there is nothing left to time out, but `~Runtime()` (static
+destruction) can still find `DriverInFlight` stuck at 1–3. The handshake `-1` is unconditional RAII on
+pool-body entry, so a stuck `+1` means a body enqueued via `continues_on(Pool)` was never run. Capturing a
+process dump at the freeze (via in-process `MiniDumpWriteDump` — a live `cdb -p` attach fails there because
+`~Runtime` runs on the terminating thread which holds the **loader lock**, so `CreateRemoteThread`'s
+break-in can't complete) shows the reason precisely: **`cdb`'s thread list (`~`) and a `CreateToolhelp32Snapshot`
+recheck both report `liveThreads = 1`** — the pool workers and the timer thread have already been **terminated
+by `ExitProcess`**, they are not blocked. With no worker thread alive, the last hop's body can never run and
+its decrement never happens. This is why an *unbounded* wait on the `~Runtime` path would hang forever: the
+threads needed to finish the drain no longer exist, so the bounded wait + safe-leak is the only correct
+behaviour, and it is why `~Runtime` (unlike `Shutdown`) must not wait forever. The same workload that calls
+`Shutdown()` while `main` and the workers are healthy drains **10/10** (`exec_smoke --rawexit-sd`). The
+contract is therefore: **call `Shutdown()` before returning from `main`** — never rely on `~Runtime()` driving
+pool work, because at that point the pool's threads are gone.
 
 ##### Frames, by host
 

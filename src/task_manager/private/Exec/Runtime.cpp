@@ -188,17 +188,15 @@ namespace utilpp
         {
             SIMPLELOG_LOGGER_WARN("exec",
                                   "~Runtime: driver handshake did not drain ({} in flight) at "
-                                  "static destruction; armed={} entered={} left={}. This happens "
-                                  "only when Shutdown() was never called: by CRT teardown the pool "
-                                  "workers no longer service queued bodies (a sentinel posted to "
-                                  "IoPool/CpuPool here never runs), so the last armed hop(s) cannot "
-                                  "reach their RAII decrement. Leaving timer/pools alive instead of "
-                                  "destroying under use. Call Runtime::Shutdown() before main "
-                                  "returns to drain reliably (verified 10/10).",
-                                  DriverInFlight.load(std::memory_order_acquire),
-                                  DbgHopArmed.load(std::memory_order_relaxed),
-                                  DbgHopEnter.load(std::memory_order_relaxed),
-                                  DbgHopLeft.load(std::memory_order_relaxed));
+                                  "static destruction. Root cause (debugger-verified): ~Runtime "
+                                  "runs during process termination, after ExitProcess has already "
+                                  "terminated every other thread (the process has liveThreads=1 "
+                                  "here) - so the pool workers and timer thread no longer exist to "
+                                  "run a straggler hop's RAII decrement. Leaving timer/pools alive "
+                                  "instead of destroying under use is the only correct behaviour: "
+                                  "waiting here can NEVER complete. Call Runtime::Shutdown() before "
+                                  "main returns to drain reliably.",
+                                  DriverInFlight.load(std::memory_order_acquire));
             // Deliberately no reset: leak the still-referenced execution resources.
             TimerCtx.release();
             IoPool.release();

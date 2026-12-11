@@ -235,12 +235,10 @@ namespace utilpp
             ::exec::schedule_after(TimerCtx->get_scheduler(),
                                    std::chrono::duration_cast<TimedScheduler::duration>(Delay))
             | stdexec::then([Self]() noexcept {
-                  Self->DbgHopArmed.fetch_add(1, std::memory_order_relaxed);
                   Self->DriverInFlight.fetch_add(1, std::memory_order_acq_rel);
               })
             | stdexec::continues_on(Pool)
             | stdexec::then([Self, F, Pool, Period]() noexcept {
-                  Self->DbgHopEnter.fetch_add(1, std::memory_order_relaxed);
                    // The handshake is released when this body LEAVES, not on entry:
                    // the last statement re-arms the timer, and arming touches the
                    // timer context. Releasing at the entry left that step
@@ -252,7 +250,6 @@ namespace utilpp
                         Runtime* Owner;
                          ~Released()
                          {
-                             Owner->DbgHopLeft.fetch_add(1, std::memory_order_relaxed);
                              if (Owner->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel) == 1
                                 && Owner->DriverWaiting.load(std::memory_order_seq_cst))
                            {

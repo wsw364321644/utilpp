@@ -491,16 +491,6 @@ namespace utilpp
         std::mutex DriverMtx;
         std::condition_variable DriverCv;
 
-        // Orphan-localisation counters (remediation plan 3.2). The handshake decrement is
-        // unconditional RAII on pool-body entry, so a leaked +1 can only be a hop whose pool
-        // body never ran. These three split the cause: armed = +1 taken on the timer thread;
-        // entered = the continues_on(Pool) body started on a worker; left = that body finished.
-        //   armed > entered  -> body was enqueued to the pool but NO worker ran it
-        //   entered > left   -> a body is stuck inside Advance/re-arm (user callback)
-        std::atomic<unsigned long long> DbgHopArmed{ 0 };
-        std::atomic<unsigned long long> DbgHopEnter{ 0 };
-        std::atomic<unsigned long long> DbgHopLeft{ 0 };
-
         std::unique_ptr<ThreadPool> IoPool;
         std::unique_ptr<ThreadPool> CpuPool;
         std::unique_ptr<::exec::timed_thread_context> TimerCtx;
