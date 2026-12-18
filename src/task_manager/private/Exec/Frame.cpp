@@ -1,6 +1,5 @@
 #include <Exec/Frame.h>
 #include <Exec/Runtime.h>
-#include <Exec/Diag.h>
 
 #include <cassert>
 #include <utility>
@@ -245,13 +244,6 @@ namespace utilpp
         // race is safe (Advance and Stop both drain via single-owner try_dequeue).
         assert(CurrentPhase() != Phase::Destroyed && "Frame::Advance on a destroyed frame");
 
-        // The main frame is advanced by the host on the main thread. A pool
-        // frame is advanced by a worker of its pool, so the check does not apply.
-        if (!PoolHosted)
-        {
-            Owner.Diag().AssertMainThread("Frame::Advance");
-        }
-
         // Parameter Dt differs from the DeltaSeconds member to avoid shadowing.
         DeltaSeconds.store(Dt, std::memory_order_relaxed);
         LastAdvanceTimeRep.store(std::chrono::steady_clock::now().time_since_epoch().count(),
@@ -312,15 +304,21 @@ namespace utilpp
 
         if (NextDeadlineTime == std::chrono::steady_clock::time_point{})
         {
-            // First advance: due now, so the first delay is a full period.
             NextDeadlineTime = Now;
         }
         NextDeadlineTime += Period;
-
-        // What is left of the period. Zero when the previous advance already
-        // used it up: the next advance runs immediately, the deadline chain
-        // keeps the cadence.
-        return RemainingDelay(Period, NextDeadlineTime - Now);
+        // NextDeadlineTime was last clamped into [Now_prev, Now_prev+Period], and the timer that
+        // re-enters this method never fires early (pool scheduling only adds latency), so
+        // Remaining is bounded by Period at the top end. Only the behind case (Remaining <= 0, a
+        // body/queue stall) is reachable: run now and resync the grid to Now (never burst-catch-up).
+        auto Remaining = NextDeadlineTime - Now;
+        const auto Zero = std::chrono::steady_clock::duration::zero();
+        if (Remaining <= Zero)
+        {
+            NextDeadlineTime = Now;
+            Remaining = Zero;
+        }
+        return Remaining;
     }
 
     void Frame::DispatchWaiter(Waiter* W) noexcept

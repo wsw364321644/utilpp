@@ -1,6 +1,5 @@
 #include <Exec/Runtime.h>
 #include <Exec/Frame.h>
-#include <Exec/Diag.h>
 
 #include "ThreadNaming.h"
 
@@ -33,21 +32,33 @@ namespace utilpp
         // pump, so this frame's new NextFrame waiters are not woken in the same frame.
         FrameState->Advance(DeltaSeconds);
 
-        std::size_t Executed = 0;
         if (Cfg.MainPumpBudget.count() > 0)
         {
-            Executed = MainLoop.PumpFor(Cfg.MainPumpBudget);
-            if (!MainLoop.IsEmpty())
-            {
-                DiagState->RecordPumpBudgetExceeded(Executed);
-            }
+            MainLoop.PumpFor(Cfg.MainPumpBudget);
         }
         else
         {
-            Executed = MainLoop.Pump();
+            MainLoop.Pump();
         }
+    }
 
-        DiagState->RecordFrame(DeltaSeconds, MainLoop.GetDepth());
+    void Runtime::RunOneFrame() noexcept
+    {
+        if (!IsStarted() || State.load(std::memory_order_acquire) != ShutState::Running)
+        {
+            return;
+        }
+        // Pace like Run() but WITHOUT blocking: only advance a frame once at least one frame
+        // interval (OneFrameInterval = 1/FpsTarget, precomputed at Init) has elapsed since the last
+        // real Tick. GetDeltaToNow() is read-only (does not advance the recorder), so calls faster
+        // than the target rate are cheap no-ops and never consume/corrupt the accumulated dt. When
+        // due, Tick() advances the recorder and returns that accumulated elapsed as the frame dt.
+        if (OneFrameClock.GetDeltaToNow<std::chrono::steady_clock::duration>() < OneFrameInterval)
+        {
+            return;
+        }
+        const float Dt = std::chrono::duration<float>(OneFrameClock.Tick()).count();
+        Tick(Dt);
     }
 
     // -------------------------------------------------------------------------
@@ -160,9 +171,8 @@ namespace utilpp
         // races the DriverWaiting store (the notifier read it as false just before this set it)
         // costs at most one tick instead of hanging. The tick is a heartbeat for the log, not a
         // poll loop - the normal exit is the notify. Called only from Shutdown(), whose scope
-        // drain has already run while the workers are alive, so the handshake is bounded and
-        // always reaches zero; a task that never completes is a caller bug, not something to
-        // time out on.
+        // drain has already run while the workers are alive, so the handshake provably reaches
+        // zero; a task that never completes is a caller bug, not something to wait out.
         auto now = std::chrono::steady_clock::now();
         auto nextHeartbeat = now + std::chrono::seconds{ 1 };
         while (!drained())
@@ -201,6 +211,8 @@ namespace utilpp
         // already consumed is subtracted, so the cadence stays fixed instead of
         // drifting by the work time of every advance.
         const auto Delay = F->DelayToNextAdvance(Period);
+
+
 
         // The timer context is used directly, not the Timer() accessor: the
         // driver is armed during Init(), before the runtime is marked started.

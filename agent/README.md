@@ -315,7 +315,7 @@ Config (`RuntimeConfig`): `IoThreads` (default 4), `CpuThreads` (0 = hardware_co
 #### 7.2.3 Execution resources
 
 `RT().Io()` / `RT().Cpu()` return `PoolHandle` — an erased scheduler, NOT the pool's own scheduler type. `PoolHandle::schedule()` enqueues through `Runtime::PoolBegin` compiled in the DLL, so `exec::static_thread_pool`/`asio_thread_pool` never appears in a consumer. This is the fix for the `/MT` checked-iterator fault: two modules must not walk one pool's internal vectors under two CRTs (§9). `PoolHandle` models `stdexec::scheduler` (its `PoolSender::get_env` advertises `get_completion_scheduler<set_value_t> == PoolHandle`, kept for parity with every other stdexec scheduler sender even though this stdexec's `scheduler` concept does not require it).
-`RT().Main()` → `MainSchedulerHandle` (§7.2.4). `RT().Timer()` → `TimedScheduler` (`schedule_after`/`schedule_at`). `RT().Serial(name)` → `SerialHandle` (§7.2.4). `RT().PoolThreads(kind)`, `RT().Scope()`, `RT().Diag()`.
+`RT().Main()` → `MainSchedulerHandle` (§7.2.4). `RT().Timer()` → `TimedScheduler` (`schedule_after`/`schedule_at`). `RT().Serial(name)` → `SerialHandle` (§7.2.4). `RT().PoolThreads(kind)`, `RT().Scope()`.
 
 `UTILPP_TEST_EXPOSE_POOL=ON` adds `IoRaw()/CpuRaw()` returning the concrete scheduler — **positive control only** (reproduces the cross-module fault).
 
@@ -361,11 +361,7 @@ grp.request_stop();                           // cancel just this group (at hop 
 
 `SpawnInto` is a header template, so `grp.spawn(...)` and its op-state new/delete stay in the **caller's `/MT` heap**. Registration (`RegisterGroup`) is dedup-by-pointer; a group auto-unregisters once it confirms empty (via a self-re-arming `on_empty` watcher) and re-registers on the next spawn (reuse). `Shutdown` drains still-registered groups (request_stop + `sync_wait(on_empty)`) before freeing pools, while workers are alive. `exec::async_scope`'s internal `std::mutex`/`on_empty` are process-level (verified: MSVC `std::mutex` wraps an SRWLOCK, `condition_variable` a CONDITION_VARIABLE), so cross-module use under `/MT` is safe.
 
-#### 7.2.8 Diagnostics (`Diag`)
-
-`RT().Diag()` — `Snapshot()` (`DiagStats`), `FrameBudgetMs()/SetFrameBudgetMs()`, counters `RecordSpawned/Failed/Stopped/PumpBudgetExceeded/Frame`, `BindCurrentThread(name)`.
-
-#### 7.2.9 `CallbackSender` (`CallbackSender.h`)
+#### 7.2.8 `CallbackSender` (`CallbackSender.h`)
 
 Bridges a completion-callback API into a sender: `MakeCallbackSender<Value, Error>()` → `{ sender, set_value, set_exception }`, `+`-composed with cancellation. Used by `net_util::HttpAwait`. The receiver env carries the scope stop token.
 

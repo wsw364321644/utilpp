@@ -103,11 +103,12 @@ add_subdirectory(src/simple_util)
 add_subdirectory(src/simple_utilpp_header)
 add_subdirectory(src/simple_utilpp)
 add_subdirectory(src/simple_logger)
-add_subdirectory(src/task_manager)
 add_subdirectory(src/rpc_parser)
 add_subdirectory(src/crypto_lib_helper)
 add_subdirectory(src/system_info_util)
 add_subdirectory(src/memory_pool)
+
+add_subdirectory(src/task_manager)
 
 if(UTILPP_ENABLE_ZLIB)
 	ImportProject(ZLIB STATIC ${STATIC_CRT} ${SSH} FIND TAG v1.3.2)

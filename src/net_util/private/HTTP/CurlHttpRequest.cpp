@@ -369,7 +369,9 @@ HttpThreadRespContentReceiveDelegateType& FCurlHttpRequest::OnHttpThreadRespCont
 }
 
 void FCurlHttpRequest::CancelRequest()
-{}
+{
+    OnProcessRequestComplete() = nullptr;
+}
 
 EHttpRequestStatus FCurlHttpRequest::GetStatus()
 {

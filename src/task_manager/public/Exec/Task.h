@@ -14,7 +14,6 @@
 // =============================================================================
 
 #include "Runtime.h"
-#include "Diag.h"
 
 #include <exec/task.hpp>
 #include <exec/async_scope.hpp>
@@ -73,10 +72,8 @@ namespace utilpp
                  | stdexec::upon_error([Context](const std::exception_ptr& E) noexcept {
                        ReportTaskException(E, Context);
                    })
-                 | stdexec::upon_stopped([]() noexcept {
-                       RT().Diag().RecordStopped();
-                   });
-        }
+                     | stdexec::upon_stopped([]() noexcept {});
+    }
     }  // namespace detail
 
     // -------------------------------------------------------------------------
@@ -89,7 +86,6 @@ namespace utilpp
     template <class Sndr>
     void Spawn(Sndr&& S, const char* Context = "<anonymous>")
     {
-        RT().Diag().RecordSpawned();
         auto Guarded = detail::WithErrorPolicy(std::forward<Sndr>(S), Context);
 
         RT().Scope().spawn(std::move(Guarded));
@@ -141,7 +137,6 @@ namespace utilpp
     template <class Sndr>
     void Runtime::SpawnInto(AsyncScope& Group, Sndr&& S, const char* Context)
     {
-        RT().Diag().RecordSpawned();
         auto Guarded = detail::WithErrorPolicy(std::forward<Sndr>(S), Context);
         Group.spawn(std::move(Guarded));
         RT().RegisterGroup(Group);   // after spawn, so the watcher sees active work
@@ -165,14 +160,12 @@ namespace utilpp
     template <class Sndr>
     [[nodiscard]] auto SpawnFuture(Sndr&& S)
     {
-        RT().Diag().RecordSpawned();
         return RT().Scope().spawn_future(std::forward<Sndr>(S));
     }
 
     template <class T>
     [[nodiscard]] auto SpawnFuture(Task<T> Work)
     {
-        RT().Diag().RecordSpawned();
         return RT().Scope().spawn_future(std::move(Work));
     }
 

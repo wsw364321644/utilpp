@@ -1,6 +1,5 @@
 #include <Exec/Runtime.h>
 #include <Exec/Frame.h>
-#include <Exec/Diag.h>
 
 #include "ThreadNaming.h"
 
@@ -79,9 +78,6 @@ namespace utilpp
         IoFrameSched = IoPool->get_scheduler();
         CpuFrameSched = CpuPool->get_scheduler();
 
-        // Diag before Frame: Frame::Advance calls Diag::AssertMainThread.
-        DiagState.reset(new utilpp::Diag());
-
         FrameState.reset(new utilpp::Frame(*this));
 
         // Pool frames are created on demand (Runtime::Frame(FrameKind::Io)), not
@@ -93,9 +89,17 @@ namespace utilpp
         // destroyed. Regression case: exec_smoke (16).
         TaskScope = std::make_unique<AsyncScope>();
 
-        // Bind main thread: record id and Diag name "Main".
+        // Bind main thread id (MainScheduler uses it for Main()/EnsureMain checks).
         MainLoop.BindCurrentThreadAsMain();
-        DiagState->BindCurrentThread("Main");
+
+        // Measure RunOneFrame() dt from here, not from singleton construction; precompute its
+        // pacing interval once (FpsTarget 0 -> 60) so the per-frame path does no division.
+        OneFrameClock.Reset();
+        {
+            const unsigned Fps = Cfg.FpsTarget ? Cfg.FpsTarget : 60u;
+            OneFrameInterval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(1.0 / static_cast<double>(Fps)));
+        }
 
         Started.store(true, std::memory_order_release);
 
@@ -184,16 +188,15 @@ namespace utilpp
     }
 
     // -------------------------------------------------------------------------
-    // Ordered shutdown
-    //
-    // 1. stop the frame signal (waiters get set_stopped)
-    // 2. broadcast stop (cooperative; running synchronous code is not interrupted)
-    // 3. pump main thread + poll the scope-drained flag until timeout
-    // 4. on timeout report abandoned tasks, never hang
-    //
-    // Does not use sync_wait(on_empty()): that cannot also pump the main thread, so
-    // tasks awaiting a main-thread continuation would deadlock. Instead observe
-    // when_empty via start_detached and a heap flag (safe even if this returns early).
+    // Ordered shutdown sequence (run by Shutdown()):
+    //   1. producers quiesced (WaitProducersIdle)
+    //   2. frames stopped; TaskScope->request_stop() (cooperative; running code is not
+    //      interrupted)
+    //   3. scope drained: pump the main thread until when_empty fires (unbounded)
+    //   4. caller groups drained, driver handshake drained, then timer + pools freed
+    // when_empty is observed via start_detached + a heap flag rather than sync_wait
+    // (on_empty): sync_wait cannot pump the main thread too, so tasks awaiting a main
+    // continuation would deadlock.
     // -------------------------------------------------------------------------
     void Runtime::WaitProducersIdle() noexcept
     {
@@ -244,8 +247,9 @@ namespace utilpp
         // this ever blocks forever, the cause is a caller-supplied task that never completes
         // (an infinite loop, a task awaiting something outside the runtime), which is a caller
         // bug, not something the runtime should paper over by leaking its pools. ~Runtime (the
-        // unsupported "never called Shutdown()" path, where workers may already be stopped)
-        // keeps the bounded wait + safe-leak instead.
+        // unsupported "never called Shutdown()" path) does not wait at all: by static destruction
+        // the worker threads are already terminated, so it stops the frames and leaks the
+        // threaded resources outright (see its body).
         Self.WaitProducersIdle();
 
         // 1. stop the frame signal
@@ -315,8 +319,8 @@ namespace utilpp
         //    UNBOUNDED on this path: once StopPoolFrames() set the frames stopped, each
         //    remaining hop's body returns at the `IsStopped() || State != Running` guard BEFORE
         //    running any user callback, so it cannot block - a live worker finishes it the
-        //    instant it is dequeued, and the count reaches zero. (The bounded+leak variant
-        //    lives in ~Runtime, for the case where the workers are no longer running at all.)
+        //    instant it is dequeued, and the count reaches zero. (~Runtime skips this wait
+        //    entirely: by static destruction the workers are already terminated.)
         Self.WaitForDriversToIdle();
 
         // 6b. Release the frames while every resource a leftover waiter could be dispatched

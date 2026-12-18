@@ -151,7 +151,7 @@ namespace utilpp
             return Depth.load(std::memory_order_acquire) == 0;
         }
 
-        // Queued depth, for back-pressure and Diag stats. Approximate: it is
+        // Queued depth, for back-pressure. Approximate: it is
         // incremented after the push and decremented after the pop.
         [[nodiscard]] std::size_t GetDepth() const noexcept
         {

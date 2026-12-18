@@ -25,7 +25,6 @@ namespace utilpp
             if (E == nullptr)
             {
                 SIMPLELOG_LOGGER_ERROR("exec", "Task failed at [{}]: non-exception error value", Ctx);
-                RT().Diag().RecordFailed();
                 return;
             }
 
@@ -41,8 +40,6 @@ namespace utilpp
             {
                 SIMPLELOG_LOGGER_ERROR("exec", "Task threw at [{}]: unknown exception", Ctx);
             }
-
-            RT().Diag().RecordFailed();
         }
     }  // namespace detail
 }  // namespace utilpp

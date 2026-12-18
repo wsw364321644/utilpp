@@ -18,8 +18,7 @@ namespace utilpp::detail
     // Name the current thread. Only the first call per thread takes effect.
     //
     // SetThreadDescription needs Win10 1607+; loaded dynamically and skipped
-    // silently if unavailable. Name is like "utilppIO-2"; PoolName feeds the Diag
-    // thread-context binding.
+    // silently if unavailable. Name is like "utilppIO-2".
     void NameCurrentThreadOnce(const std::wstring& Prefix,
                                std::string_view PoolName,
                                std::uint32_t Index) noexcept;

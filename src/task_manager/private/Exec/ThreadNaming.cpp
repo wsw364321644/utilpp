@@ -1,6 +1,5 @@
 #include "ThreadNaming.h"
 
-#include <Exec/Diag.h>
 #include <Exec/Runtime.h>
 
 #include <atomic>
@@ -64,10 +63,9 @@ namespace utilpp::detail
         }
         t_Named = true;
 
-        // Bind the Diag context name first so assertions and logs get a readable name.
+        // Build the readable name (used for the OS thread description below).
         const std::string ContextName =
             std::string(PoolName.begin(), PoolName.end()) + "-" + std::to_string(Index);
-        Runtime::Get().Diag().BindCurrentThread(ContextName);
 
 #if defined(_WIN32)
         if (SetThreadDescriptionFn SetDesc = ResolveSetThreadDescription())

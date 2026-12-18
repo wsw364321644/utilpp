@@ -38,7 +38,6 @@ namespace
 
     std::atomic<int> g_FrameCallbackCount{ 0 };
     std::atomic_bool g_FrameResumed{ false };
-    std::atomic_bool g_DiagAssertResumed{ false };
 
     // Pool-hosted frame probes.
     std::atomic<int> g_PoolFrameTicks{ 0 };
@@ -969,34 +968,6 @@ int main(int argc, char** argv)
         CHECK(g_FrameCallbackCount.load() == After);   // removed callback must not run
     }
 
-    // (10) Diag instance API.
-    {
-        auto& Diag = utilpp::RT().Diag();
-        CHECK(Diag.IsMainThread());                 // the test thread is the main thread
-        CHECK(Diag.CurrentThreadName() == "Main");
-        Diag.AssertMainThread("smoke");              // must not fire here
-
-        g_DiagAssertResumed.store(false);
-        utilpp::Spawn(
-            []() -> utilpp::Task<void> {
-                co_await utilpp::RT().Diag().AwaitAssertMainThread("smoke");
-                g_DiagAssertResumed.store(true);
-            }(),
-            "diag-assert");
-
-        for (int i = 0; i < 10 && !g_DiagAssertResumed.load(); ++i)
-        {
-            utilpp::RT().Tick(0.016f);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        CHECK(g_DiagAssertResumed.load());
-
-        const utilpp::DiagStats S = Diag.Snapshot();
-        CHECK(S.FrameCount > 0);
-        CHECK(S.SpawnedTasks > 0);
-        CHECK(Diag.FrameBudgetMs() > 0.0f);
-    }
-
     // (11) Pool-hosted frame: the runtime drives the IO frame; its callback runs
     //      on an IO worker, not on the main thread.
     {
@@ -1254,34 +1225,6 @@ int main(int argc, char** argv)
         }
         CHECK(Sum2.load() == 29);
         CHECK(Runs.load() == 6);
-
-        // Pool threads were named at Init, on this backend-generic path: every worker
-        // reported its own Diag context name, so any task landing there sees it.
-        std::atomic_int NamedIo{ 0 };
-        std::atomic_int NamedCpu{ 0 };
-        for (int i = 0; i < 4; ++i)
-        {
-            utilpp::RT().Post(utilpp::Runtime::FrameKind::Io, [&NamedIo]() noexcept {
-                if (std::string_view(utilpp::RT().Diag().CurrentThreadName()).rfind("IO-", 0) == 0)
-                {
-                    NamedIo.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
-            utilpp::RT().Post(utilpp::Runtime::FrameKind::Cpu, [&NamedCpu]() noexcept {
-                if (std::string_view(utilpp::RT().Diag().CurrentThreadName()).rfind("CPU-", 0) == 0)
-                {
-                    NamedCpu.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
-        }
-        for (int i = 0; i < 200 && (NamedIo.load() + NamedCpu.load()) < 8; ++i)
-        {
-            utilpp::RT().Tick(0.016f);
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        std::printf("[smoke] named probes io=%d cpu=%d\n", NamedIo.load(), NamedCpu.load());
-        CHECK(NamedIo.load() == 4);
-        CHECK(NamedCpu.load() == 4);
 
         CHECK_HEAP("after the fan-out");
         STAGE("leave 19");

@@ -28,5 +28,6 @@ namespace utilpp {
     };
 
     typedef rapidjson::GenericDocument<rapidjson::UTF8<>, RapidJsonAllocatorAdapter> DocumentType;
+    typedef rapidjson::GenericValue<rapidjson::UTF8<>, RapidJsonAllocatorAdapter> ValueType;
 }
 

@@ -1,6 +1,5 @@
 #include <Exec/Runtime.h>
 #include <Exec/Frame.h>
-#include <Exec/Diag.h>
 
 #include "ThreadNaming.h"
 

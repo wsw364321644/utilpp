@@ -13,7 +13,7 @@
 //
 // The instance is created on first access (utilpp singleton helper), so RT()
 // never returns a dangling reference. Init() creates the thread pools, the timer
-// thread, Diag and Frame; the scheduler accessors require Init() to have run.
+// thread and Frame; the scheduler accessors require Init() to have run.
 //
 // No virtual interface / multi-backend, no global task table / handles, no
 // type-erased any_scheduler, no priority queue. Returns concrete scheduler types
@@ -22,7 +22,9 @@
 
 #include <task_manager_export_defs.h>
 
-#include "Diag.h"
+#include <simple_os_defs.h>   // NOMINMAX before MainScheduler/exec-asio pull <windows.h>
+#include <TimeRecorder.h>     // FTimeRecorder, used by RunOneFrame()'s self-timed dt
+
 #include "MainScheduler.h"
 
 #if UTILPP_EXEC_POOL_ASIO
@@ -100,14 +102,14 @@ namespace utilpp
 
         // Per-frame main-thread pump budget. 0 = drain fully (Pump).
         std::chrono::steady_clock::duration MainPumpBudget{
-            std::chrono::milliseconds{ 4 }
+            std::chrono::milliseconds{ 33 }
         };
 
         // Period of the pool frames. The runtime advances a pool frame on this
         // period (the main frame is driven by the host instead). A frame with
         // nothing to do is skipped, so an unused pool frame costs a timer tick.
-        std::chrono::milliseconds IoFramePeriod{ 5 };
-        std::chrono::milliseconds CpuFramePeriod{ 5 };
+        std::chrono::milliseconds IoFramePeriod{ 16 };
+        std::chrono::milliseconds CpuFramePeriod{ 16 };
 
         // Target frame rate for the built-in Runtime::Run() loop (0 -> 60). Run()
         // drives RT().Tick(dt) at ~1/FpsTarget seconds until a shutdown is requested.
@@ -132,6 +134,82 @@ namespace utilpp
     class SerialHandle;
 
     // -------------------------------------------------------------------------
+    // EnsureMainAwaiter - co_await-able "resume on the main thread".
+    //
+    // await_ready short-circuits when the awaiting coroutine is already on the
+    // bound main thread (no enqueue, no frame delay). Otherwise it enqueues a
+    // resume through MainScheduler's own schedule() sender (op-state lives in the
+    // coroutine frame, so no heap per hop); the continuation runs on the next pump.
+    // await_resume yields true = now on main; false = runtime is stopping (the
+    // scheduler completed set_stopped) and the caller should bail.
+    //
+    // Deliberately single-threaded (main) only -- not offered for the Io/Cpu pools:
+    // a real work-stealing pool never inline-completes, and "already on the pool"
+    // is not a well-defined "return here" there.
+    // -------------------------------------------------------------------------
+    class EnsureMainAwaiter
+    {
+        struct Receiver
+        {
+            using receiver_concept = stdexec::receiver_tag;
+            EnsureMainAwaiter* Self;
+
+            void set_value() noexcept
+            {
+                Self->Result = true;
+                Self->Handle.resume();
+            }
+            void set_stopped() noexcept
+            {
+                Self->Result = false;
+                Self->Handle.resume();
+            }
+            void set_error(std::exception_ptr) noexcept
+            {
+                Self->Result = false;
+                Self->Handle.resume();
+            }
+        };
+
+        using Sender = MainScheduler::Sender;
+        using OpT = decltype(std::declval<const Sender&>().connect(std::declval<Receiver>()));
+
+        MainScheduler*          Sched;
+        std::coroutine_handle<> Handle;
+        bool                    Result = false;
+        OpT                     Op;
+
+    public:
+        explicit EnsureMainAwaiter(MainScheduler& S)
+            : Sched(&S)
+            , Handle{}
+            , Op(S.GetScheduler().schedule().connect(Receiver{ this }))
+        {
+        }
+
+        EnsureMainAwaiter(const EnsureMainAwaiter&) = delete;
+        EnsureMainAwaiter& operator=(const EnsureMainAwaiter&) = delete;
+
+        bool await_ready() noexcept
+        {
+            if (Sched->IsMainThread())
+            {
+                Result = true;      // already on main: no suspend, no frame delay
+                return true;
+            }
+            return false;
+        }
+
+        void await_suspend(std::coroutine_handle<> H) noexcept
+        {
+            Handle = H;
+            Op.start();             // enqueues; runs on next MainScheduler::Pump
+        }
+
+        bool await_resume() const noexcept { return Result; }
+    };
+
+    // -------------------------------------------------------------------------
     // Runtime
     // -------------------------------------------------------------------------
     // Exported: non-inline members (Init/Get/Tick/Serial/Shutdown) must be visible
@@ -146,7 +224,7 @@ namespace utilpp
         template <typename T> friend struct ::TClassSingletonHelper;
 
         // Configure and start the runtime. Call once, on the main thread.
-        // Creates the thread pools, the timer thread, Diag and Frame, and binds
+        // Creates the thread pools, the timer thread and Frame, and binds
         // the calling thread as the main thread. Returns *this.
         Runtime& Init(const RuntimeConfig& Config = {});
 
@@ -158,18 +236,17 @@ namespace utilpp
         // True once Init() has completed.
         [[nodiscard]] static bool IsInitialized() noexcept;
 
-        // Ordered shutdown. Blocks until tasks complete or timeout.
+        // Ordered shutdown: unbounded drain of the task scope, caller groups and pool-frame
+        // drivers, then frees the timer and pools. No-op if never started.
         static void Shutdown();
 
-        // Ask Run() to stop as soon as it next checks the flag. Safe from any thread; it
-        // does NOT tear anything down (Run() performs Shutdown() when its loop exits).
+        // Transition state Running -> Requested; Run() exits at its next check. Thread-safe.
+        // Does not tear anything down (Run() calls Shutdown()). No-op if never started.
         static void RequestShutDown();
 
-        // Built-in main-thread frame loop: repeatedly Tick(dt) at ~Cfg.FpsTarget until
-        // a shutdown is requested, then run Shutdown(). Call after Init(), on the main thread.
-        // (Presentation / OS-message pumping stay the host's job; run them from a main
-        // frame callback or co_await Frame().Next()). Windows sleep granularity limits
-        // cadence precision; prefer vsync-driven hosts for tight timing.
+        // Main-thread frame loop: Tick(dt) at ~Cfg.FpsTarget until state leaves Running,
+        // then Shutdown(). Call after Init(), on the main thread. Presentation and OS-message
+        // pumping are the host's job (drive them from a main-frame callback / Frame().Next()).
         static void Run();
 
         // Non-copyable / non-movable (holds async_scope / run_loop members).
@@ -198,6 +275,15 @@ namespace utilpp
         {
             AssertStarted();
             return MainLoop;
+        }
+
+        // co_await RT().EnsureMain() -> bool: true once running on the main thread
+        // (returns immediately, without suspending, if already there); false when the
+        // runtime is shutting down and the hop could not be taken. Main only, by design.
+        [[nodiscard]] EnsureMainAwaiter EnsureMain() noexcept
+        {
+            AssertStarted();
+            return EnsureMainAwaiter{ MainLoop };
         }
 
         // The pools, as consumer-safe handles. These satisfy stdexec::scheduler, so
@@ -266,13 +352,6 @@ namespace utilpp
         // =====================================================================
         // Lifetime
         // =====================================================================
-
-        // Diagnostics: statistics, assertions and thread naming.
-        [[nodiscard]] utilpp::Diag& Diag() noexcept
-        {
-            AssertStarted();
-            return *DiagState;
-        }
 
         // Frame signal: the per-frame wake-up and the per-frame callback table.
         [[nodiscard]] utilpp::Frame& Frame() noexcept
@@ -408,6 +487,13 @@ namespace utilpp
         // woken in that frame (avoids re-entry).
         void Tick(float DeltaSeconds);
 
+        // Advance exactly one frame, self-timed with a persistent FTimeRecorder, paced to
+        // Cfg.FpsTarget (0 -> 60): a frame runs only once at least 1/FpsTarget seconds have elapsed
+        // since the last real Tick, and dt passed to Tick is that accumulated elapsed time. Unlike
+        // Runtime::Run() it does NOT block/wait - call it freely from a host loop; sub-interval calls
+        // are cheap no-ops. Does nothing unless started & running.
+        void RunOneFrame() noexcept;
+
         [[nodiscard]] const RuntimeConfig& Config() const noexcept
         {
             return Cfg;
@@ -459,10 +545,10 @@ namespace utilpp
 
         // Wait until no pool-frame driver hop is in flight (DriverInFlight == 0). Called only
         // from Shutdown(), which has already request_stop'd the scope and drained it while the
-        // workers are alive, so the count is bounded and the last body's ~Released notifies this.
-        // Event-driven (no sampling); a once-a-second heartbeat is logged while waiting so a
-        // genuinely stuck frame callback is diagnosable rather than silent. Waits until zero -
-        // a task that never completes is a caller bug, not something to time out on.
+        // workers are alive, so the count provably reaches zero and the last body's ~Released
+        // notifies this. Event-driven (no sampling); a once-a-second heartbeat is logged while
+        // waiting so a genuinely stuck frame callback is diagnosable rather than silent. Waits
+        // until zero - a task that never completes is a caller bug, not something to wait out.
         void WaitForDriversToIdle() noexcept;
 
         // Wait until no caller sits between passing its started/not-shutting check and
@@ -553,7 +639,12 @@ namespace utilpp
         std::unordered_map<std::string, SerialNode*> Serials;
 
         std::unique_ptr<utilpp::Frame> FrameState;
-        std::unique_ptr<utilpp::Diag> DiagState;
+
+        // Drives RunOneFrame()'s dt. Reset at Init so the first frame's dt is measured from the
+        // start of the run, not from singleton construction.
+        FTimeRecorder OneFrameClock;
+        // RunOneFrame() pacing interval (1/FpsTarget, FpsTarget 0 -> 60). Computed once in Init.
+        std::chrono::steady_clock::duration OneFrameInterval{};
 
         // The pool schedulers, captured in Init(). A pool frame's dispatch
         // context points at one of them, so it must stay alive as long as the
