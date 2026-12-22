@@ -23,6 +23,10 @@ class IPC_EXPORT MessageServerUV :public IMessageServer
 public:
     MessageServerUV();
     virtual ~MessageServerUV();
+    MessageServerUV(const MessageServerUV&) = delete;
+    MessageServerUV& operator=(const MessageServerUV&) = delete;
+    MessageServerUV(MessageServerUV&&) = delete;
+    MessageServerUV& operator=(MessageServerUV&&) = delete;
 
 public:
     bool OpenServer(EMessageConnectionType, const std::string& url) override;
@@ -48,7 +52,6 @@ private:
     EMessageConnectionType messageConnectionType;
     union UVHandle_u serverHandle;
     std::vector<std::unique_ptr<MessageSessionUV>> sessions;
-    std::shared_mutex sessionMutex;
     uint32_t idCount;
     std::string url;
 

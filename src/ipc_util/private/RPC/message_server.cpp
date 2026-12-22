@@ -30,12 +30,8 @@ void MessageServerUV::Run()
 
 void MessageServerUV::Stop()
 {
-    uv_stop(loop);
+    //uv_stop(loop);
     CloseServer();
-
-    uv_walk(loop, [](uv_handle_t* handle, void* arg) {
-        uv_close(handle, nullptr);
-        }, nullptr);
     uv_run(loop, UV_RUN_DEFAULT);
     uv_loop_close(loop);
 }
@@ -125,27 +121,34 @@ bool MessageServerUV::OpenServer(EMessageConnectionType type, const std::string&
 
 void MessageServerUV::CloseServer()
 {
-    for (auto& session : sessions) {
-        CloseConnection(session.get());
-    }
     switch (messageConnectionType) {
     case EMessageConnectionType::EMCT_IPC: {
         auto& pipeHandle = serverHandle.PipeHandle;
-        uv_close((uv_handle_t*)&pipeHandle, NULL);
+        if (!uv_is_closing((uv_handle_t*)&pipeHandle))
+            uv_close((uv_handle_t*)&pipeHandle, NULL);
         break;
     }
     case EMessageConnectionType::EMCT_TCP: {
         auto& tcpHandle = serverHandle.TCPHandle;
-        uv_close((uv_handle_t*)&tcpHandle, NULL);
+        if (!uv_is_closing((uv_handle_t*)&tcpHandle))
+            uv_close((uv_handle_t*)&tcpHandle, NULL);
         break;
     }
     case EMessageConnectionType::EMCT_UDP: {
         auto& udpHandle = serverHandle.UDPHandle;
-        uv_close((uv_handle_t*)&udpHandle, NULL);
+        if (!uv_is_closing((uv_handle_t*)&udpHandle))
+            uv_close((uv_handle_t*)&udpHandle, NULL);
         break;
     }
     }
-
+    std::vector<MessageSessionUV*> snapshot;
+    snapshot.reserve(sessions.size());
+    for (auto& session : sessions) {
+        snapshot.push_back(session.get());
+    }
+    for (auto* session : snapshot) {
+        CloseConnection(session);
+    }
 }
 
 
@@ -157,11 +160,8 @@ void MessageServerUV::UVOnConnection(uv_stream_t* stream, int status)
     }
 
     MessageSessionUV* session;
-    {
-        std::scoped_lock<std::shared_mutex> guard(sessionMutex);
-        sessions.emplace_back(std::make_unique<MessageSessionUV>(this));
-        session = sessions.back().get();
-    }
+    sessions.emplace_back(std::make_unique<MessageSessionUV>(this));
+    session = sessions.back().get();
     session->ID = idCount++;
 
     switch (messageConnectionType) {
@@ -207,37 +207,19 @@ void MessageServerUV::UVOnUDPRecv(uv_udp_t* handle, ssize_t nread, const uv_buf_
         SIMPLELOG_LOGGER_ERROR(nullptr,"{},OnConnection other recv udp error", "UVOnUDPRecv");
     }
     MessageSessionUV* session;
-    sessionMutex.lock_shared();
     auto itr = std::find_if(sessions.begin(), sessions.end(), [&](const std::unique_ptr<MessageSessionUV>& ptr)->bool {
         return ptr->ClientHandle.RemoteAddr == addr;
         });
-
     if (itr == sessions.end()) {
-        sessionMutex.unlock_shared();
-        sessionMutex.lock();
-        auto itr = std::find_if(sessions.begin(), sessions.end(), [&](const std::unique_ptr<MessageSessionUV>& ptr)->bool {
-            return ptr->ClientHandle.RemoteAddr == addr;
-            });
-        if (itr == sessions.end()) {
-            sessions.emplace_back(std::make_unique<MessageSessionUV>(this));
-            session = sessions.back().get();
-            session->ID = idCount++;
-            sessionMutex.unlock();
-
-
-            auto& client = session->ClientHandle.RemoteAddr;
-            client = addr;
-
-            TriggerOnConnectDelegates(session);
-        }
-        else {
-            session = itr->get();
-            sessionMutex.unlock();
-        }
+        sessions.emplace_back(std::make_unique<MessageSessionUV>(this));
+        session = sessions.back().get();
+        session->ID = idCount++;
+        auto& client = session->ClientHandle.RemoteAddr;
+        client = addr;
+        TriggerOnConnectDelegates(session);
     }
     else {
         session = itr->get();
-        sessionMutex.unlock_shared();
     }
 
     if (nread <= 0) {
@@ -256,10 +238,7 @@ void MessageServerUV::UVOnUDPRecv(uv_udp_t* handle, ssize_t nread, const uv_buf_
 void MessageServerUV::OnSessionClose(MessageSessionUV* session)
 {
     session->TriggerOnDisconnectDelegates(session);
-    {
-        std::scoped_lock guard(sessionMutex);
-        sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [&](const auto& ptr)->bool {
-            return  ptr.get() == session;
-            }));
-    }
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(), [&](const auto& ptr)->bool {
+        return  ptr.get() == session;
+        }));
 }
