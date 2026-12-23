@@ -77,6 +77,17 @@ namespace
         (void)W;
         g_BudgetRan.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // --- schedule() completion-contract tests (OpState::start fast path) ---
+    struct StubRcv
+    {
+        using receiver_concept = stdexec::receiver_t;
+        bool* Value;
+        bool* Stopped;
+        void set_value() noexcept { *Value = true; }
+        void set_stopped() noexcept { *Stopped = true; }
+        template <class... E> void set_error(E&&...) noexcept { *Stopped = true; }
+    };
 }  // namespace
 
 int main()
@@ -200,6 +211,47 @@ int main()
         if (First != 1) { std::printf("FAIL: budget pump must stop after one item\n"); ++Failures; }
         if (Second != 2) { std::printf("FAIL: the remainder must stay queued\n"); ++Failures; }
         if (g_BudgetRan.load() != 3) { std::printf("FAIL: budget item count\n"); ++Failures; }
+    }
+
+    // ---------------------------------------------------------------------
+    // 4) schedule() completion contract (OpState::start fast path)
+    // ---------------------------------------------------------------------
+    {
+        // a) start on main, running scheduler -> completes INLINE before start returns.
+        {
+            utilpp::MainScheduler Sched;
+            Sched.BindCurrentThreadAsMain();
+            bool v = false, s = false;
+            auto op = stdexec::connect(stdexec::schedule(Sched.GetScheduler()), StubRcv{ &v, &s });
+            stdexec::start(op);
+            if (!v) { std::printf("FAIL: main-thread schedule must complete inline\n"); ++Failures; }
+            if (!Sched.IsEmpty()) { std::printf("FAIL: inline completion must not enqueue\n"); ++Failures; }
+        }
+
+        // b) start on main AFTER RequestStop -> not inline; delivered set_stopped by the pump.
+        {
+            utilpp::MainScheduler Sched;
+            Sched.BindCurrentThreadAsMain();
+            Sched.RequestStop();
+            bool v = false, s = false;
+            auto op = stdexec::connect(stdexec::schedule(Sched.GetScheduler()), StubRcv{ &v, &s });
+            stdexec::start(op);
+            if (v || s) { std::printf("FAIL: stopped scheduler must not complete inline\n"); ++Failures; }
+            Sched.Pump();
+            if (v || !s) { std::printf("FAIL: stopped schedule must be pumped as set_stopped\n"); ++Failures; }
+        }
+
+        // c) start off-thread -> enqueued, runs on the next pump (not inline anywhere).
+        {
+            utilpp::MainScheduler Sched;
+            Sched.BindCurrentThreadAsMain();
+            bool v = false, s = false;
+            auto op = stdexec::connect(stdexec::schedule(Sched.GetScheduler()), StubRcv{ &v, &s });
+            std::thread([&op] { stdexec::start(op); }).join();
+            if (v) { std::printf("FAIL: off-thread schedule must not run before Pump\n"); ++Failures; }
+            Sched.Pump();
+            if (!v) { std::printf("FAIL: off-thread schedule must run on Pump\n"); ++Failures; }
+        }
     }
 
     if (Failures == 0)

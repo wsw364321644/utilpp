@@ -1,24 +1,5 @@
 #pragma once
 
-// =============================================================================
-// MainScheduler - pollable main-thread scheduler (the only self-built scheduler).
-//
-// Pump()/PumpFor() run AT MOST the number of items that were queued when the frame
-// started, then return (non-blocking), so the host keeps control of the frame loop.
-// The bound is a COUNT, not a frame-membership guarantee: Depth (a counter) and the queue
-// are independent, and the MPMC queue gives no global FIFO across producers, so with a
-// concurrent enqueue one new item may take a slot while an older one slips to the next
-// frame. That is fine for the frame's own waiter hand-off (Runtime::Tick drains the frame
-// waiters into this queue before Pump runs, so those were enqueued before the snapshot)
-// but is deliberately NOT a strict per-frame partition - nothing here pretends to be.
-// stdexec's run_loop only offers a blocking run(), which cannot drive a per-frame pump.
-//
-// Queue: moodycamel::ConcurrentQueue of item pointers - lock-free, and no
-// per-item allocation (the queue keeps the pointers in blocks it allocates
-// itself). Per-frame load is tens to hundreds of items.
-// Part of the public interface (return type of Runtime::Main()).
-// =============================================================================
-
 #include <stdexec/execution.hpp>
 
 #include <moodycamel/concurrentqueue.h>
@@ -34,19 +15,20 @@
 
 namespace utilpp
 {
+    // Pollable main-thread scheduler. Runtime::Tick calls Pump/PumpFor on the bound
+    // main thread; Enqueue is safe from any thread. schedule() completes on the main
+    // thread: inline when the start already runs there and the scheduler is running,
+    // otherwise on the next pump (set_stopped once RequestStop was called).
     class MainScheduler
     {
     public:
-        // Intrusive work item. opstate derives from this; its address is fixed at
-        // start(), so enqueuing is safe.
+        // Queue element. Execute is the completion thunk set by the producer.
         struct WorkItem
         {
             using ExecuteFn = void (*)(WorkItem*) noexcept;
 
             ExecuteFn Execute{ nullptr };
 
-            // Link used by an intrusive chain (the frame's waiter chain used this;
-            // it is now a lock-free queue, so the field is free for other uses).
             WorkItem* Next{ nullptr };
 
             void Run() noexcept
@@ -57,7 +39,6 @@ namespace utilpp
 
         MainScheduler() = default;
 
-        // Non-copyable / non-movable: opstates hold a pointer to this object.
         MainScheduler(const MainScheduler&) = delete;
         MainScheduler& operator=(const MainScheduler&) = delete;
         MainScheduler(MainScheduler&&) = delete;
@@ -65,8 +46,9 @@ namespace utilpp
 
         ~MainScheduler()
         {
-            // Queue must already be drained by Runtime::Shutdown. Pending items would
-            // mean a shutdown bug; their receivers' lifetimes are unknown, so assert.
+            // Assert fires if work was still queued at destruction: a consumer
+            // receiver of unknown lifetime would be dropped. Runtime::Shutdown
+            // pumps the queue before releasing the scheduler.
             WorkItem* Leak = PopOne();
             assert(Leak == nullptr
                 && "MainScheduler destroyed with pending work items; "
@@ -74,26 +56,22 @@ namespace utilpp
             (void)Leak;
         }
 
-        // ---------------------------------------------------------------------
-        // Main-thread interface
-        // ---------------------------------------------------------------------
-
-        // Record the calling thread as main. Call once from Runtime::Init on the main thread.
+        // Record the caller as the main thread. Called once from Runtime::Init.
         void BindCurrentThreadAsMain() noexcept
         {
             MainThreadId = std::this_thread::get_id();
             MainThreadBound.store(true, std::memory_order_release);
         }
 
+        // True only after BindCurrentThreadAsMain and only on that thread.
         [[nodiscard]] bool IsMainThread() const noexcept
         {
             return MainThreadBound.load(std::memory_order_acquire)
                 && std::this_thread::get_id() == MainThreadId;
         }
 
-        // Run the items pending at frame start, then return (non-blocking).
-        // Items enqueued while this call runs stay queued for the next frame.
-        // Main thread only.
+        // Run the items queued at entry (count snapshot), then return. Items enqueued
+        // while it runs are left for the next call. Assert fires off the main thread.
         std::size_t Pump() noexcept
         {
             assert(IsMainThread() && "MainScheduler::Pump must be called on main thread");
@@ -106,18 +84,18 @@ namespace utilpp
                 WorkItem* Cur = PopOne();
                 if (Cur == nullptr)
                 {
-                    break;               // empty, or a producer is mid-push
+                    break;
                 }
 
-                Cur->Run();               // may destroy Cur; do not touch it afterwards
+                Cur->Run();
                 ++Count;
             }
 
             return Count;
         }
 
-        // Like Pump but stops after Budget; the remaining items stay queued and
-        // run on the next frame. Bounds single-frame stalls. Main thread only.
+        // Pump with a wall-clock budget: stops after Budget, remainder stays queued.
+        // Assert fires off the main thread.
         std::size_t PumpFor(std::chrono::steady_clock::duration Budget) noexcept
         {
             assert(IsMainThread() && "MainScheduler::PumpFor must be called on main thread");
@@ -139,7 +117,7 @@ namespace utilpp
 
                 if (std::chrono::steady_clock::now() >= Deadline)
                 {
-                    break;               // budget spent; the rest stays queued
+                    break;
                 }
             }
 
@@ -151,16 +129,13 @@ namespace utilpp
             return Depth.load(std::memory_order_acquire) == 0;
         }
 
-        // Queued depth, for back-pressure. Approximate: it is
-        // incremented after the push and decremented after the pop.
         [[nodiscard]] std::size_t GetDepth() const noexcept
         {
             return Depth.load(std::memory_order_acquire);
         }
 
-        // ---------------------------------------------------------------------
-        // Any-thread interface
-        // ---------------------------------------------------------------------
+        // Queue an item for the next pump. Any thread. Depth counts visible items
+        // (incremented after the push; a snapshot may briefly undercount).
         void Enqueue(WorkItem* Item) noexcept
         {
             if (Item == nullptr)
@@ -170,13 +145,10 @@ namespace utilpp
 
             Items_.enqueue(Item);
 
-            // Counted after the push: the frame snapshot then never exceeds the
-            // items that were pending when the frame started.
             Depth.fetch_add(1, std::memory_order_relaxed);
         }
 
-        // Set at shutdown: items later pumped complete via set_stopped. Enqueue does
-        // not reject; ExecuteImpl checks this flag. Shutdown pumps until drained.
+        // Shutdown latch: later completions are delivered set_stopped by the pump.
         void RequestStop() noexcept
         {
             StopRequested.store(true, std::memory_order_release);
@@ -187,9 +159,6 @@ namespace utilpp
             return StopRequested.load(std::memory_order_acquire);
         }
 
-        // ---------------------------------------------------------------------
-        // stdexec scheduler protocol
-        // ---------------------------------------------------------------------
         struct Scheduler;
 
         struct Attrs
@@ -211,11 +180,11 @@ namespace utilpp
             Rcvr Rcvr_;
             MainScheduler* Self;
 
+            // Completion order: scheduler stop, then receiver stop token, then value.
             static void ExecuteImpl(WorkItem* P) noexcept
             {
                 auto& Op = *static_cast<OpState*>(P);
 
-                // Stopping: complete as stopped so the coroutine takes the cancel path.
                 if (Op.Self->IsStopRequested())
                 {
                     stdexec::set_stopped(std::move(Op.Rcvr_));
@@ -242,7 +211,6 @@ namespace utilpp
                 this->Execute = &ExecuteImpl;
             }
 
-            // opstate is not movable; relies on guaranteed copy elision from connect.
             OpState(const OpState&) = delete;
             OpState& operator=(const OpState&) = delete;
             OpState(OpState&&) = delete;
@@ -250,6 +218,15 @@ namespace utilpp
 
             void start() noexcept
             {
+                // Placement fast path: on main + running -> complete inline (placement
+                // only; runs ahead of other threads' queued items). To DEFER one frame,
+                // await Frame().Next() explicitly. Off main, or after RequestStop:
+                // enqueued, delivered set_stopped/value by the next pump.
+                if (Self->IsMainThread() && !Self->IsStopRequested())
+                {
+                    ExecuteImpl(this);
+                    return;
+                }
                 Self->Enqueue(this);
             }
         };
@@ -307,7 +284,7 @@ namespace utilpp
         }
 
     private:
-        // Pop one item; nullptr when the queue is empty.
+
         WorkItem* PopOne() noexcept
         {
             WorkItem* Item = nullptr;
@@ -319,14 +296,6 @@ namespace utilpp
             return nullptr;
         }
 
-        // Lock-free MPSC queue of item pointers.
-        //
-        // moodycamel::ConcurrentQueue is a value queue: it keeps the items in
-        // blocks it allocates itself (32 x 32 pointers per producer by default),
-        // so the queue costs resident memory but no per-item allocation. Ordering
-        // is FIFO per producer; across producers the consumer rotates between
-        // them, so the global order is not the enqueue order. The frame boundary
-        // does not depend on that order: it is the count snapshot below.
         moodycamel::ConcurrentQueue<WorkItem*> Items_;
 
         std::atomic<std::size_t> Depth{ 0 };
@@ -336,7 +305,6 @@ namespace utilpp
         std::atomic_bool MainThreadBound{ false };
     };
 
-    // Attrs::query needs Scheduler complete, so it is defined out of line.
     inline auto
     MainScheduler::Attrs::query(stdexec::get_completion_scheduler_t<stdexec::set_value_t>) const noexcept
         -> Scheduler
@@ -351,4 +319,4 @@ namespace utilpp
         return Scheduler{ Self };
     }
 
-}  // namespace utilpp
+}

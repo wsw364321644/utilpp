@@ -889,20 +889,35 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    // (4) Main-scheduler continuation runs when the frame loop pumps it.
+    // (4) Main-scheduler completion contract (MainScheduler.h OpState::start fast path):
+    //     on main the hop completes INLINE (placement only); off main it is pumped.
     std::atomic_bool MainRan{ false };
     Spawn(
         stdexec::just()
             | stdexec::continues_on(RT().Main())
             | stdexec::then([&MainRan] { MainRan.store(true, std::memory_order_release); }),
         "smoke-main");
+    CHECK(MainRan.load(std::memory_order_acquire));   // inline: no Tick needed
 
-    for (int i = 0; i < 50 && !MainRan.load(std::memory_order_acquire); ++i)
+    std::atomic_bool OffMainRan{ false };
+    {
+        std::thread producer([&] {
+            Spawn(stdexec::just()
+                      | stdexec::continues_on(RT().Main())
+                      | stdexec::then([&OffMainRan] {
+                            OffMainRan.store(true, std::memory_order_release);
+                        }),
+                  "smoke-main-offthread");
+        });
+        producer.join();
+    }
+    CHECK(!OffMainRan.load(std::memory_order_acquire));   // off main: queued, not inline
+    for (int i = 0; i < 50 && !OffMainRan.load(std::memory_order_acquire); ++i)
     {
         RT().Tick(0.016f);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    CHECK(MainRan.load(std::memory_order_acquire));
+    CHECK(OffMainRan.load(std::memory_order_acquire));    // delivered by the frame loop
 
     // (5) Timer thread -> main thread continuation.
     // Delay() must accept a plain std::chrono::milliseconds and convert it to

@@ -19,6 +19,8 @@ MessageServerUV::~MessageServerUV()
 
 void MessageServerUV::Tick(float delSec)
 {
+    if (stopped)
+        return;
     uv_run(loop, UV_RUN_NOWAIT);
 }
 
@@ -30,6 +32,9 @@ void MessageServerUV::Run()
 
 void MessageServerUV::Stop()
 {
+    if (stopped)
+        return;
+    stopped = true;
     //uv_stop(loop);
     CloseServer();
     uv_run(loop, UV_RUN_DEFAULT);

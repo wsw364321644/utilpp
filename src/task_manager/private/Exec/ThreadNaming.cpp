@@ -12,13 +12,12 @@ namespace utilpp::detail
 {
     namespace
     {
-        // Each thread is named once.
+
         thread_local bool t_Named = false;
 
 #if defined(_WIN32)
         using SetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
 
-        // Load once. nullptr means unsupported (pre Win10 1607).
         SetThreadDescriptionFn ResolveSetThreadDescription() noexcept
         {
             static SetThreadDescriptionFn Fn = []() noexcept -> SetThreadDescriptionFn {
@@ -51,7 +50,7 @@ namespace utilpp::detail
             return Result;
         }
 #endif
-    }  // namespace
+    }
 
     void NameCurrentThreadOnce(const std::wstring& Prefix,
                                std::string_view PoolName,
@@ -63,7 +62,6 @@ namespace utilpp::detail
         }
         t_Named = true;
 
-        // Build the readable name (used for the OS thread description below).
         const std::string ContextName =
             std::string(PoolName.begin(), PoolName.end()) + "-" + std::to_string(Index);
 
@@ -71,7 +69,7 @@ namespace utilpp::detail
         if (SetThreadDescriptionFn SetDesc = ResolveSetThreadDescription())
         {
             const std::wstring Wide = Prefix + ToWide(ContextName);
-            // Failure is harmless; ignore the return value.
+
             (void)SetDesc(GetCurrentThread(), Wide.c_str());
         }
 #endif
@@ -91,4 +89,4 @@ namespace utilpp::detail
 #endif
     }
 
-}  // namespace utilpp::detail
+}

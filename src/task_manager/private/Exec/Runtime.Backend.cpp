@@ -18,13 +18,9 @@
 
 namespace utilpp
 {
-    // -------------------------------------------------------------------------
-    // Thread naming
-    //
-    // static_thread_pool exposes no handle, so naming is done by running a sentinel
-    // task pinned to each thread (get_scheduler_on_thread). sync_wait ensures naming
-    // completes before Init returns.
-    // -------------------------------------------------------------------------
+
+    // Name pool workers from inside their own threads (SetThreadDescription is
+    // per-caller): re-arms N jobs per round until every worker named itself, 500ms cap.
     void Runtime::NamePoolThreads()
     {
         if (!Cfg.NameThreads)
@@ -32,14 +28,6 @@ namespace utilpp
             return;
         }
 
-        // Backend-generic: a thread names itself the first time it runs one of these
-        // tasks, so no per-thread scheduler handle is needed (the asio backend has
-        // none). Posts are repeated in rounds until every worker has reported in,
-        // because with work stealing a single round can leave an idle worker
-        // untouched - the loop's exit condition IS the coverage guarantee, bounded by
-        // the budget below. The index comes from a counter taken at first naming, so
-        // the names are stable (utilppIO-0, utilppCPU-3, ...) without depending on
-        // thread identity or creation order.
         auto NamePool = [this](ThreadPool& Pool, std::string_view Tag)
         {
             const std::uint32_t N = Pool.available_parallelism();
@@ -87,20 +75,11 @@ namespace utilpp
         NamePool(*CpuPool, "CPU");
     }
 
-    // -------------------------------------------------------------------------
-    // Post / Switch - the only pool entry points
-    //
-    // Everything that names exec::static_thread_pool lives here, so the pool's
-    // schedule() (and the checked-iterator bookkeeping it performs on the pool's own
-    // vectors) is compiled in exactly one module. The work item itself was allocated
-    // by the caller and is freed by the caller's Destroy thunk.
-    // -------------------------------------------------------------------------
+    // Producer window (seq_cst count) paired with Shutdown's WaitProducersIdle:
+    // not running -> free the payload; running -> spawn onto the chosen scheduler,
+    // exceptions logged, payload freed on the worker.
     void Runtime::PostErased(FrameKind Where, ErasedWork Work)
     {
-        // Announce as a producer BEFORE reading the flags (seq_cst on both sides pairs
-        // with Shutdown's seq_cst exchange + WaitProducersIdle), so Shutdown either sees
-        // this count and waits, or this read sees State != Running and backs off. Holding it
-        // across the TaskScope->spawn below is what prevents the check-then-use race.
         ActiveProducers.fetch_add(1, std::memory_order_seq_cst);
         if (Work.Invoke == nullptr || !IsStarted()
             || State.load(std::memory_order_seq_cst) != ShutState::Running)
@@ -113,9 +92,6 @@ namespace utilpp
             return;
         }
 
-        // Owned by the runtime for the life of the hop; deleted by the task itself. Posted
-        // work is a detached task, so a throwing callable is logged here (the detached-task
-        // error policy), not compile-time rejected like a frame callback.
         auto* Holder = new ErasedWork(Work);
         auto Run = [Holder]() noexcept {
             try
@@ -135,9 +111,9 @@ namespace utilpp
             }
             if (Holder->Destroy != nullptr)
             {
-                Holder->Destroy(Holder->Self);   // caller's free
+                Holder->Destroy(Holder->Self);
             }
-            delete Holder;                       // runtime's own
+            delete Holder;
         };
 
         switch (Where)
@@ -157,16 +133,14 @@ namespace utilpp
             break;
         }
 
-        // The spawn is registered and the work is now owned by the scope; release the
-        // producer count so Shutdown may tear the scope down.
         ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
     }
 
+    // Producer window as PostErased. Not running (or no-op handle): SetStopped is
+    // invoked INLINE on this thread before returning. Running: detached hop onto the
+    // pool, SetValue on a worker.
     void Runtime::PoolBegin(std::uint32_t WhichPool, ErasedDone Done) noexcept
     {
-        // The hop is heap-owned by this library from here on: the caller only ever sees
-        // the trampolines it passed, and nothing here may assume the operation state is
-        // still alive after they run.
         struct Hop
         {
             ErasedDone R;
@@ -179,7 +153,7 @@ namespace utilpp
             ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
             if (Done.SetStopped != nullptr)
             {
-                Done.SetStopped(Done.Self);   // may resume and destroy the caller's op state
+                Done.SetStopped(Done.Self);
             }
             return;
         }
@@ -188,9 +162,6 @@ namespace utilpp
         const FrameKind Kind = static_cast<FrameKind>(WhichPool);
         ThreadPool& Pool = (Kind == FrameKind::Cpu) ? *CpuPool : *IoPool;
 
-        // Deliberately not spawned into TaskScope: the hop belongs to a task the scope
-        // already accounts for. Making it scope work would let a schedule() hop count
-        // as outstanding work that only exists because a tracked task awaits it.
         ::exec::start_detached(
             stdexec::starts_on(Pool.get_scheduler(),
                                stdexec::just() | stdexec::then([H]() noexcept {
@@ -201,8 +172,6 @@ namespace utilpp
                                    delete H;
                                })));
 
-        // The hop is enqueued on the pool; Pool.get_scheduler() use is done. Release the
-        // producer so Shutdown may free the pools.
         ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
     }
 
@@ -211,9 +180,9 @@ namespace utilpp
         Handle = H;
 
         ErasedWork W{};
-        W.Self    = this;          // non-owning: the awaiter lives in the coroutine frame
+        W.Self    = this;
         W.Invoke = &Resume;
-        W.Destroy = nullptr;       // nothing to free: the handle holder is the caller's frame
+        W.Destroy = nullptr;
         Owner->PostErased(Kind, W);
     }
 
@@ -237,13 +206,9 @@ namespace utilpp
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Named serial streams
-    // -------------------------------------------------------------------------
-    // One shared node per named stream: the context (freed when this node dies) plus a
-    // refcount covering the map entry ("registry") and every SerialHandle. All new/delete
-    // and the shared_ptr live in THIS module, so a handle crossing a /MT boundary is just
-    // a pointer whose AddRef/Release are DLL functions.
+    // Ref-counted named serial context: Runtime::Serial() finds-or-creates + add-refs,
+    // SerialHandle copy/move adjust refs, the last release deletes the node (which stops
+    // the single-thread context).
     struct Runtime::SerialNode
     {
         explicit SerialNode(std::shared_ptr<SerialContext> C) : Ctx(std::move(C)) {}
@@ -263,9 +228,7 @@ namespace utilpp
     {
         if (N != nullptr && N->Refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
-            // Last owner. ~SerialNode drops the shared_ptr -> ~single_thread_context,
-            // which calls finish() + join() on its thread. Runs here, in the DLL, on the
-            // thread that held the final reference (same as the old ReleaseSerial did).
+
             delete N;
         }
     }
@@ -276,9 +239,9 @@ namespace utilpp
         {
             return N->Ctx->get_scheduler();
         }
-        // run_loop::scheduler is not default-constructible, so an invalid handle has no
-        // scheduler to hand back. Scheduling on a default-constructed SerialHandle is a
-        // caller error; fail loudly rather than invent a value.
+
+        // Assert text meaning: scheduling through a SerialHandle that was released
+        // (default-constructed or already released) - invalid(), check before use.
         assert(false && "schedule() on an invalid SerialHandle");
         std::terminate();
     }
@@ -293,13 +256,12 @@ namespace utilpp
         auto It = Serials.find(Key);
         if (It == Serials.end())
         {
-            // single_thread_context is non-movable; it lives behind a shared_ptr in the
-            // node. The map entry keeps one reference for its whole registration.
+
             auto* N = new SerialNode{ std::make_shared<SerialContext>() };
-            N->Refs.store(1, std::memory_order_relaxed);   // the registry reference
+            N->Refs.store(1, std::memory_order_relaxed);
             It = Serials.emplace(std::move(Key), N).first;
         }
-        SerialAddRef(It->second);                          // + the returned handle
+        SerialAddRef(It->second);
         return SerialHandle{ It->second };
     }
 
@@ -310,11 +272,9 @@ namespace utilpp
         if (It != Serials.end())
         {
             SerialNode* N = It->second;
-            Serials.erase(It);            // later Serial(name) starts a fresh stream
-            SerialRelease(N);             // drop the registry ref; node survives for handles
+            Serials.erase(It);
+            SerialRelease(N);
         }
     }
 
-
-
-}  // namespace utilpp
+}

@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include <stdexec/execution.hpp>
@@ -20,7 +19,7 @@ namespace utilpp
 
     namespace detail
     {
-        // set_value signature: void carries no argument.
+
         template<class T>
         struct CallbackValueSignature
         {
@@ -33,7 +32,6 @@ namespace utilpp
             using type = stdexec::set_value_t();
         };
 
-        // Sender completion signatures.
         template<class T, class E>
         struct CallbackSignatures
         {
@@ -47,7 +45,6 @@ namespace utilpp
             >;
         };
 
-        // When E is already exception_ptr, avoid declaring the error signature twice.
         template<class T>
         struct CallbackSignatures<T, std::exception_ptr>
         {
@@ -61,18 +58,11 @@ namespace utilpp
         };
     }
 
-    // =========================================================================
-    // CallbackSender<T, E, Initiate>
-    //
-    // T        : success value type, may be void
-    // E        : business error type of the legacy API
-    // Initiate : callable that starts the legacy async API
-    //
-    // Initiate form: CancelFunction(Completion) or void(Completion).
-    // Completion is copyable and safe to store; a late call after the receiver is
-    // gone is a no-op (weak_ptr). Exactly one completion path wins (CAS).
-    // =========================================================================
-
+    // Bridges one-shot external callbacks (HTTP/download completions) into a stdexec
+    // sender: start() calls Initiate(Completion, Cancel*) from the producer thread;
+    // the Completion handle (type-erased, shared_ptr-witnessed) completes the receiver
+    // exactly once - later/after-stop calls are no-ops. The Cancel callback (stop token
+    // or explicit cancel) runs a caller-provided cancel function and completes stopped.
     template<class T, class E, class Initiate>
     class CallbackSender
     {
@@ -85,6 +75,9 @@ namespace utilpp
         explicit CallbackSender(Initiate Init)
             : Initiate_(std::move(Init))
         {
+            // Assert text meanings: results travel through a noexcept completion path;
+            // T (the value) and E (the error type) must never throw when moved into the
+            // shared state - otherwise a callback completion would terminate.
             static_assert(std::is_void_v<T> ||
                           std::is_nothrow_move_constructible_v<T>,
                 "CallbackSender result T must be nothrow move constructible");
@@ -99,8 +92,8 @@ namespace utilpp
             struct State;
 
         public:
-            // Handed to the legacy API; invoke it on completion. Holds weak_ptr so a
-            // late callback does not extend (or dangle on) the receiver.
+            // Externally callable completion. Holds a weak_ptr: once the operation is
+            // stopped/destroyed, every set_* silently no-ops (late callbacks are safe).
             class Completion
             {
                 friend class Operation;
@@ -114,7 +107,6 @@ namespace utilpp
             public:
                 Completion() = default;
 
-                // Success with value (T not void).
                 void set_value(T Value) const noexcept
                     requires (!std::is_void_v<T>)
                 {
@@ -124,7 +116,6 @@ namespace utilpp
                     }
                 }
 
-                // Success without value (T is void).
                 void set_value() const noexcept
                     requires std::is_void_v<T>
                 {
@@ -134,7 +125,6 @@ namespace utilpp
                     }
                 }
 
-                // Business error.
                 void set_error(E Error) const noexcept
                 {
                     if (auto S = State_.lock())
@@ -143,7 +133,6 @@ namespace utilpp
                     }
                 }
 
-                // Translate a legacy internal exception into exception_ptr.
                 void set_exception(std::exception_ptr Error) const noexcept
                 {
                     if (auto S = State_.lock())
@@ -152,7 +141,6 @@ namespace utilpp
                     }
                 }
 
-                // Finish as stopped.
                 void set_stopped() const noexcept
                 {
                     if (auto S = State_.lock())
@@ -169,7 +157,6 @@ namespace utilpp
                     : Receiver_(std::move(R))
                 {}
 
-                // All completion paths race here; only one completes the receiver.
                 bool TryComplete() noexcept
                 {
                     bool Expected = false;
@@ -229,8 +216,6 @@ namespace utilpp
                     }
                 }
 
-                // Stop requested: cancel the legacy API first, then complete stopped.
-                // If cancellation synchronously completes, TryComplete decides the winner.
                 void RequestStop() noexcept
                 {
                     CancelFunction Cancel;
@@ -264,8 +249,6 @@ namespace utilpp
                     CompleteStopped();
                 }
 
-                // Store the cancel function returned by Initiate. If a stop was already
-                // requested before Initiate returned, run the new cancel immediately.
                 void SetCancel(CancelFunction Cancel) noexcept
                 {
                     bool CancelNow = false;
@@ -340,7 +323,6 @@ namespace utilpp
             {
                 auto KeepAlive = State_;
 
-                // Register on the receiver's stop token; may fire immediately if stopped.
                 auto Token = stdexec::get_stop_token(
                     stdexec::get_env(KeepAlive->Receiver_));
 
@@ -405,10 +387,6 @@ namespace utilpp
         Initiate Initiate_;
     };
 
-    // =========================================================================
-    // Factory
-    // =========================================================================
-
     template<class T, class E, class Initiate>
     [[nodiscard]]
     auto MakeCallbackSender(Initiate&& Init)
@@ -420,4 +398,4 @@ namespace utilpp
         };
     }
 
-} // namespace utilpp
+}

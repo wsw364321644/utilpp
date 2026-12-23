@@ -52,6 +52,7 @@ private:
     EMessageConnectionType messageConnectionType;
     union UVHandle_u serverHandle;
     std::vector<std::unique_ptr<MessageSessionUV>> sessions;
+    bool stopped = false;
     uint32_t idCount;
     std::string url;
 
