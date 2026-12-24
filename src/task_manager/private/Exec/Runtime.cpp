@@ -139,14 +139,13 @@ namespace utilpp
 
         MainLoop.RequestStop();
 
-        if (!gracefulAlreadyRan)
-        {
-            SIMPLELOG_LOGGER_WARN("exec",
-                                  "~Runtime: Shutdown() was never called; pools/timer/scope/serials "
-                                  "leaked on purpose instead of joined (worker threads are already "
-                                  "gone at process exit). Call Runtime::Shutdown() before main returns "
-                                  "for a graceful teardown.");
-        }
+        // Assert text meaning: ~Runtime reached without Shutdown() - the graceful
+        // teardown contract was skipped. Deliberately an assert, not a log: this runs
+        // during static destruction, where the logger may already be destroyed. The
+        // Release build keeps falling through the leak-on-purpose path above.
+        assert(gracefulAlreadyRan
+               && "~Runtime: Shutdown() was never called; pools/timer/scope/serials leaked "
+                  "on purpose instead of joined. Call Runtime::Shutdown() before main returns");
     }
 
     // Yield-spin until all in-flight producer windows (Post/PoolBegin between the
