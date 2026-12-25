@@ -38,8 +38,7 @@ namespace utilpp
             return std::forward<Sndr>(S)
                  | stdexec::upon_error([Context](const std::exception_ptr& E) noexcept {
                        ReportTaskException(E, Context);
-                   })
-                     | stdexec::upon_stopped([]() noexcept {});
+                   });
     }
     }
 
