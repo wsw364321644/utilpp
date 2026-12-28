@@ -266,34 +266,6 @@ namespace utilpp
             void (*Destroy)(void* Self) noexcept{ nullptr };
         };
 
-        class TASK_MANAGER_EXPORT SwitchAwaiter
-        {
-        public:
-            SwitchAwaiter(Runtime& R, FrameKind K) noexcept : Owner(&R), Kind(K) {}
-
-            SwitchAwaiter(const SwitchAwaiter&) = delete;
-            SwitchAwaiter& operator=(const SwitchAwaiter&) = delete;
-
-            bool await_ready() const noexcept { return false; }
-            void await_suspend(std::coroutine_handle<> H) noexcept;
-            void await_resume() const noexcept {}
-
-        private:
-            Runtime*  Owner;
-            FrameKind Kind;
-            std::coroutine_handle<> Handle{};
-
-            static void Resume(void* Self) noexcept;
-        };
-
-        // Move the coroutine to the given frame's thread: resumed when that frame
-        // advances (main) or by its pool job (Io/Cpu).
-        [[nodiscard]] SwitchAwaiter Switch(FrameKind Where) noexcept
-        {
-            AssertStarted();
-            return SwitchAwaiter(*this, Where);
-        }
-
         // Queue one-shot work onto a frame's thread (runs at the frame's next advance).
         template <class Fn>
         void Post(FrameKind Where, Fn F)
@@ -477,7 +449,20 @@ namespace utilpp
 
             static void OnValue(void* S) noexcept
             {
-                stdexec::set_value(std::move(static_cast<Op*>(S)->R));
+                auto* o = static_cast<Op*>(S);
+                // Re-check the external stop source at run time: a stop requested while this
+                // hop sat in the pool queue still delivers set_stopped (mirrors MainScheduler,
+                // which checks at pop). R is alive here because the coroutine is suspended.
+                const auto Token = stdexec::get_stop_token(stdexec::get_env(o->R));
+                if constexpr (!stdexec::unstoppable_token<decltype(Token)>)
+                {
+                    if (Token.stop_requested())
+                    {
+                        stdexec::set_stopped(std::move(o->R));
+                        return;
+                    }
+                }
+                stdexec::set_value(std::move(o->R));
             }
 
             static void OnStopped(void* S) noexcept
@@ -487,6 +472,18 @@ namespace utilpp
 
             void start() noexcept
             {
+                // Priority: consult the external stop source before dispatching, so an
+                // already-requested cancellation short-circuits to set_stopped without
+                // touching the pool. (Runtime shutdown latch is still handled in PoolBegin.)
+                const auto Token = stdexec::get_stop_token(stdexec::get_env(R));
+                if constexpr (!stdexec::unstoppable_token<decltype(Token)>)
+                {
+                    if (Token.stop_requested())
+                    {
+                        stdexec::set_stopped(std::move(R));
+                        return;
+                    }
+                }
                 // PoolBegin: enqueues unless the runtime is stopping, then may complete
                 // inline (set_stopped) on THIS thread before returning.
                 RT().PoolBegin(H.pool_kind(), ErasedDone{ this, &OnValue, &OnStopped });

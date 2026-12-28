@@ -175,22 +175,6 @@ namespace utilpp
         ActiveProducers.fetch_sub(1, std::memory_order_seq_cst);
     }
 
-    void Runtime::SwitchAwaiter::await_suspend(std::coroutine_handle<> H) noexcept
-    {
-        Handle = H;
-
-        ErasedWork W{};
-        W.Self    = this;
-        W.Invoke = &Resume;
-        W.Destroy = nullptr;
-        Owner->PostErased(Kind, W);
-    }
-
-    void Runtime::SwitchAwaiter::Resume(void* Self) noexcept
-    {
-        static_cast<SwitchAwaiter*>(Self)->Handle.resume();
-    }
-
     std::uint32_t Runtime::PoolThreads(FrameKind Kind) noexcept
     {
         AssertStarted();
