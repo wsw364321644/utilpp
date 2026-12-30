@@ -5,7 +5,7 @@
 
 #include <exec/start_detached.hpp>
 #include <stdexec/execution.hpp>
-
+#include <FunctionExitHelper.h>
 #include <LoggerHelper.h>
 
 #include <atomic>
@@ -187,40 +187,38 @@ namespace utilpp
 
         ::exec::start_detached(
             ::exec::schedule_after(TimerCtx->get_scheduler(),
-                                   std::chrono::duration_cast<TimedScheduler::duration>(Delay))
+                std::chrono::duration_cast<TimedScheduler::duration>(Delay))
             | stdexec::then([Self]() noexcept {
-                  Self->DriverInFlight.fetch_add(1, std::memory_order_acq_rel);
-              })
+                Self->DriverInFlight.fetch_add(1, std::memory_order_acq_rel);
+                })
             | stdexec::continues_on(Pool)
             | stdexec::then([Self, F, Pool, Period]() noexcept {
+                FunctionExitHelper_t releaseGuard(
+                    [Self]() {
+                        if (Self->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel) == 1
+                            && Self->DriverWaiting.load(std::memory_order_seq_cst))
+                        {
 
-                    struct Released
-                    {
-                        Runtime* Owner;
-                         ~Released()
-                         {
-                             if (Owner->DriverInFlight.fetch_sub(1, std::memory_order_acq_rel) == 1
-                                && Owner->DriverWaiting.load(std::memory_order_seq_cst))
-                           {
+                            std::lock_guard<std::mutex> Lock(Self->DriverMtx);
+                            Self->DriverCv.notify_all();
+                        }
+                    }
+                );
 
-                               std::lock_guard<std::mutex> Lock(Owner->DriverMtx);
-                               Owner->DriverCv.notify_all();
-                           }
-                       }
-                   } Release{ Self };
+                if (F->IsStopped() || Self->State.load(std::memory_order_acquire) != ShutState::Running)
+                {
+                    return;
+                }
 
-                  if (F->IsStopped() || Self->State.load(std::memory_order_acquire) != ShutState::Running)
-                  {
-                      return;
-                  }
+                if (F->HasWork())
+                {
+                    F->AdvanceAuto();
+                }
 
-                  if (F->HasWork())
-                  {
-                      F->AdvanceAuto();
-                  }
-
-                  Self->SchedulePoolFrameAdvance(F, Pool, Period);
-              }));
+                Self->SchedulePoolFrameAdvance(F, Pool, Period);
+                }
+            )
+        );
     }
 
 }

@@ -233,20 +233,26 @@ namespace utilpp
                         Cancel = std::move(Cancel_);
                     }
 
-                    if (Cancel)
+                    if (!Cancel)
                     {
-                        try
-                        {
-                            Cancel();
-                        }
-                        catch (...)
-                        {
-                            CompleteException(std::current_exception());
-                            return;
-                        }
+                        // No cancel hook: nothing else can ever complete the operation.
+                        CompleteStopped();
+                        return;
                     }
 
-                    CompleteStopped();
+                    try
+                    {
+                        Cancel();
+                    }
+                    catch (...)
+                    {
+                        CompleteException(std::current_exception());
+                    }
+                    // NB: do NOT CompleteStopped here when a cancel hook exists. Cancel() only
+                    // requests cancellation; the operation's own completion path (Completion's
+                    // set_value/set_error/set_stopped) delivers the final signal once the external
+                    // work has actually quiesced. Completing here would let the awaiting coroutine
+                    // free resources the external I/O is still writing to.
                 }
 
                 void SetCancel(CancelFunction Cancel) noexcept
