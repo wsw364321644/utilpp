@@ -55,7 +55,8 @@ enum class EDownloadCode {
     COULDNT_CONNECT,
     TIMEOUT,
     SSL_CONNECT_ERROR,
-    SERVER_ERROR
+    SERVER_ERROR,
+    CANCELLED
 };
 
 typedef struct DownloadFileInfo
@@ -86,4 +87,5 @@ enum class EFileTaskStatus :uint8_t{
     DownloadChunk,
     Download,
     Finished,
+    Cancelling,
 };

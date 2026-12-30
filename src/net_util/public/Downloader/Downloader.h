@@ -67,8 +67,10 @@ public:
     virtual DownloadTaskHandle_t AddTask(std::u8string_view url, FCharBuffer& contentBuf) = 0;
     virtual DownloadTaskHandle_t AddTask(std::u8string_view url, std::u8string_view path = std::u8string_view()) = 0;
     virtual void LoadDiskTask(std::u8string_view) = 0;
+    // Request cancellation: stop issuing new requests for the task, wait for in-flight work to
+    // quiesce, then fire the finished delegate with EDownloadCode::CANCELLED and remove the task.
+    virtual void CancelTask(DownloadTaskHandle_t) = 0;
 
-    virtual void RemoveTask(DownloadTaskHandle_t) = 0;
     virtual bool RegisterDownloadProgressDelegate(DownloadTaskHandle_t, FDownloadProgressDelegate) = 0;
     virtual bool RegisterDownloadFinishedDelegate(DownloadTaskHandle_t, FDownloadFinishedDelegate) = 0;
     virtual bool RegisterGetFileInfoDelegate(DownloadTaskHandle_t, FGetFileInfoDelegate) = 0;

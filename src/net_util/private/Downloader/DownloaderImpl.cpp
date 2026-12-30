@@ -123,6 +123,14 @@ public:
     std::atomic_uint64_t LastTime;
     std::atomic_uint64_t PreTime;
     std::atomic_bool bTriggerProgressCB{ false };
+    // Cancellation quiescence (see FDownloader::CancelTask + Tick/TickIO/TransferBuf):
+    // CancelTask flips Status to EFileTaskStatus::Cancelling and cancels every tracked HTTP
+    // request; Tick stops issuing new requests for it. InBufChunks = chunks currently sitting in
+    // some FDownloadBuf::ChunkList (BufPool, BufInIO, or in flight over HTTP); TickIO only erases
+    // a chunk after SaveDate wrote it. Requests = in-flight HTTP requests (chunk GETs, the HEAD
+    // probe, the no-content-length GET). A Cancelling file completes (delegate CANCELLED + remove)
+    // only once InBufChunks is 0 and Requests is empty.
+    std::atomic_int  InBufChunks{ 0 };
     std::string Path;
     std::string WorkPath;
     std::string FileName;
@@ -130,8 +138,7 @@ public:
     FCharBuffer* Content{ nullptr };
     kj::Array<uint8_t> ChunksCompleteFlag;
     kj::Array<uint8_t> ChunksDownloadFlag;
-    //std::vector<std::byte> ChunksCompleteFlag;
-    //std::vector<std::byte> ChunksDownloadFlag;
+
     uint32_t ChunkNum{ 0 };
     capnp::MallocMessageBuilder MessageBuilder;
     std::unordered_map<HttpRequestPtr, std::shared_ptr<file_chunk_t>> Requests;
@@ -486,6 +493,7 @@ bool FDownloadBuf::InsertInBuf(std::shared_ptr < file_chunk_t> pchunk) {
         if (pold_chunk->BufCursor - cursor >= len) {
             ChunkList.insert(itr, pchunk);
             pchunk->BufCursor = cursor;
+            pchunk->File->InBufChunks.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         cursor = pold_chunk->BufCursor + old_range.second - old_range.first;
@@ -493,6 +501,7 @@ bool FDownloadBuf::InsertInBuf(std::shared_ptr < file_chunk_t> pchunk) {
     if (Buf + Len - cursor >= len) {
         ChunkList.push_back(pchunk);
         pchunk->BufCursor = cursor;
+        pchunk->File->InBufChunks.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return false;
@@ -505,6 +514,7 @@ bool FDownloadBuf::RemoveChunk(std::shared_ptr<file_chunk_t> pchunk)
         return false;
     }
     ChunkList.erase(itr);
+    pchunk->File->InBufChunks.fetch_sub(1, std::memory_order_relaxed);
     pchunk->Buf.reset();
     pchunk->BufCursor = nullptr;
     return true;
@@ -644,6 +654,15 @@ void FDownloader::TransferBuf()
         }
         for (int i = 0; i < count; i++) {
             auto& buf = BufIOCompleteBuf[i];
+            // Chunks TickIO failed to save are still in the list; they never leave through
+            // TickIO's erase. Account for them and fail the file here (Tick/TransferBuf is main).
+            for (auto& pchunk : buf->ChunkList) {
+                auto& pFile = pchunk->File;
+                pFile->InBufChunks.fetch_sub(1, std::memory_order_relaxed);
+                if (pFile->Status != EFileTaskStatus::Finished) {
+                    pFile->Finish(EDownloadCode::INTERNAL_ERROR, "SaveDate error");
+                }
+            }
             buf->ChunkList.clear();
             BufPool.push_back(buf);
         }
@@ -667,7 +686,7 @@ void FDownloader::StartDownloadWithoutContentLength(std::shared_ptr<FDownloadFil
     auto req = HttpManager.NewRequest();
     req->SetURL(pfile->URL);
     req->SetVerb(VERB_GET);
-    req->SetHeader("User-Agent", "Downloader");
+    req->SetHeader("user-agent", "Downloader");
     req->EnableRespContent(false);
     req->OnHttpThreadRespContentReceive() = [pfile](HttpRequestPtr, int64_t oldSize, int64_t newSize, void* ptr, int64_t len) {
         pfile->DownloadSize = newSize;
@@ -680,7 +699,15 @@ void FDownloader::StartDownloadWithoutContentLength(std::shared_ptr<FDownloadFil
         pfile->bTriggerProgressCB = true;
         };
     req->OnProcessRequestComplete() = [pfile](HttpRequestPtr req, HttpResponsePtr resp, bool res) {
+        // Drains the gate in Tick (Requests.empty()) before doing anything else.
+        pfile->Requests.erase(req);
         if (!res) {
+            if (req->GetStatus() == EHttpRequestStatus::Cancelled) {
+                // User cancellation: this path writes Content from the Io thread inside the
+                // receive callback, so the file must not complete until the request actually
+                // stopped. Tick reports CANCELLED once the gate is quiet.
+                return;
+            }
             pfile->Finish(EDownloadCode::SERVER_ERROR, "net failed");
             return;
         }
@@ -732,10 +759,6 @@ FDownloadTaskIterator FDownloader::End() {
     outitr.itr = std::move(internalItr);
     return outitr;
 }
-//DownloadTaskHandle FDownloader::AddTask(std::string url, std::string path) {
-//    FDownloadFile* df = new FDownloadFile(url, path);
-//    return AddTask(df);
-//}
 
 DownloadTaskHandle_t FDownloader::AddTask(std::u8string_view url, FCharBuffer& contentBuf)
 {
@@ -771,13 +794,24 @@ void FDownloader::LoadDiskTask(std::u8string_view pathStr)
         1);
 }
 
-void FDownloader::RemoveTask(DownloadTaskHandle_t handle)
+void FDownloader::CancelTask(DownloadTaskHandle_t handle)
 {
     auto itr = Files.find(handle);
     if (itr == Files.end()) {
         return;
     }
-    RequireRemoveFiles.insert(itr->first);
+    auto& pfile = itr->second;
+    if (pfile->Status == EFileTaskStatus::Finished) {
+        // Already completed: Tick removes it, do not resurrect it into Cancelling.
+        return;
+    }
+    pfile->Status = EFileTaskStatus::Cancelling;
+    // Abort in-flight HTTP transfers right away instead of waiting for them to finish.
+    for (auto& [Req, Chunk] : pfile->Requests) {
+        if (Req) {
+            Req->CancelRequest();
+        }
+    }
 }
 
 bool FDownloader::RegisterDownloadProgressDelegate(DownloadTaskHandle_t handle, FDownloadProgressDelegate Delegate)
@@ -847,6 +881,24 @@ void FDownloader::Tick(float delSec)
     RequireRemoveFiles.clear();
     for (auto& [handle, pfile] : Files) {
         switch (pfile->Status) {
+        case EFileTaskStatus::Cancelling: {
+            // Waiting to exit: no new requests. Two things must go quiet first:
+            //  - InBufChunks: chunks still sitting in a FDownloadBuf, TickIO writes their Content
+            //    on the Io thread and would otherwise touch a buffer the resumed coroutine frees.
+            //  - Requests: HTTP requests still in flight. The no-content-length path writes
+            //    Content directly from the Io-thread receive callback, so the file may only
+            //    complete once that request is really stopped.
+            if (pfile->InBufChunks.load(std::memory_order_acquire) == 0 && pfile->Requests.empty())
+            {
+                auto Delegate = std::move(pfile->DownloadFinishedDelegate);
+                pfile->DownloadFinishedDelegate = nullptr;
+                if (Delegate) {
+                    Delegate(DownloadTaskHandle(handle), EDownloadCode::CANCELLED);
+                }
+                RequireRemoveFiles.insert(handle);
+            }
+            break;
+        }
         case EFileTaskStatus::Idle: {
             auto preq = HttpManager.NewRequest();
             preq->SetURL(pfile->URL);
@@ -854,8 +906,8 @@ void FDownloader::Tick(float delSec)
                 preq->SetNeedURLEncode(true);
             }
             preq->SetVerb(VERB_HEAD);
-            preq->SetHeader("User-Agent", "Downloader");
-            preq->SetHeader("Referer", preq->GetURL());
+            preq->SetHeader("user-agent", "Downloader");
+            preq->SetHeader("referer", preq->GetURL());
             auto pweakFile = pfile->weak_from_this();
             preq->OnProcessRequestComplete() =
                 [this, pweakFile, handle](HttpRequestPtr req, HttpResponsePtr rep, bool res) {
@@ -863,7 +915,20 @@ void FDownloader::Tick(float delSec)
                 if (!pfile) {
                     return;
                 }
-                if (!res || rep->GetContentLength() == 0) {
+                pfile->Requests.erase(req);
+                if (pfile->Status != EFileTaskStatus::Init) {
+                    // Cancelled (Cancelling) or already finished while this HEAD was in flight:
+                    // leave the file alone, Cancelling reports CANCELLED once it is quiet.
+                    return;
+                }
+                if (!res) {
+                    if (req->GetStatus() == EHttpRequestStatus::Cancelled) {
+                        return;   // user cancellation, not a server error
+                    }
+                    pfile->Finish(EDownloadCode::SERVER_ERROR, "net error");
+                    return;
+                }
+                if (rep->GetContentLength() == 0) {
                     pfile->Finish(EDownloadCode::SERVER_ERROR, "net error");
                     return;
                 }
@@ -874,7 +939,7 @@ void FDownloader::Tick(float delSec)
                 pfile->SetFileSize(rep->GetContentLength());
                 pfile->URL = rep->GetURL();
 
-                auto str = std::string(rep->GetHeader("Content-Disposition"));
+                auto str = std::string(rep->GetHeader("content-disposition"));
                 if (!str.empty()) {
                     try {
                         std::regex filename_reg(
@@ -904,7 +969,7 @@ void FDownloader::Tick(float delSec)
                 else {
                     ParsedURL_t parseRes;
                     ParseUrl(pfile->URL, parseRes);
-                    if (pfile->UpdateOnlineFilename(parseRes.outPath)) {
+                    if (pfile->UpdateOnlineFilename(std::filesystem::path(parseRes.outPath).filename().string())) {
                         auto outhandle = InsertFilePath(ConvertViewToU8View(pfile->Path), handle);
                         if (outhandle != handle) {
                             pfile->Finish(EDownloadCode::FILE_EXIST, "filename exist");
@@ -916,6 +981,10 @@ void FDownloader::Tick(float delSec)
                 if (pfile->GetFileInfoDelegate) {
                     pfile->GetFileInfoDelegate(handle, GetTaskInfo(pfile));
                 }
+                if (pfile->Status != EFileTaskStatus::Idle) {
+                    return;
+                }
+
                 if (!pfile->Content) {
                     auto& pathBuf = *FPathBuf::GetThreadSingleton();
                     pathBuf.SetPath(ConvertViewToU8View( pfile->Path));
@@ -934,6 +1003,8 @@ void FDownloader::Tick(float delSec)
                 }
                 };
             HttpManager.ProcessRequest(preq);
+            // Tracked so CancelTask() aborts it and the Cancelling gate waits for its completion.
+            pfile->Requests.try_emplace(preq, nullptr);
             pfile->SetStatus(EFileTaskStatus::Init);
             break;
         }
@@ -968,7 +1039,7 @@ void FDownloader::Tick(float delSec)
                 auto req = HttpManager.NewRequest();
                 req->SetURL(pfile->URL);
                 req->SetVerb(VERB_GET);
-                req->SetHeader("User-Agent", "Downloader");
+                req->SetHeader("user-agent", "Downloader");
                 auto range = pchunk->GetRange();
                 req->SetRange(range.first, range.second - 1);
                 req->GetResponse()->SetContentBuf(pchunk->BufCursor, pchunk->GetChunkSize());
@@ -1016,6 +1087,7 @@ void FDownloader::Tick(float delSec)
                 pfile->DownloadFinishedDelegate(DownloadTaskHandle(handle), pfile->Code);
                 pfile->DownloadFinishedDelegate = nullptr;
             }
+            RequireRemoveFiles.insert(handle);
             break;
         }
         }
@@ -1038,11 +1110,12 @@ void FDownloader::TickIO(float delSec)
                 if (pFile->SaveDate(chunk) == chunk->GetChunkSize()) {
                     pFile->CompleteChunk(chunk);
                     pFile->SaveRecoveryInfo();
+                    pFile->InBufChunks.fetch_sub(1, std::memory_order_release);
                     itr = buf->ChunkList.erase(itr);
                 }
                 else {
                     SIMPLELOG_LOGGER_ERROR(nullptr, "Downloader SavaDate Error");
-                    std::advance(itr, 1);
+                    std::advance(itr, 1);  // keep in ChunkList -> TransferBuf fails the file on main
                 }
             }
             BufIOComplete.enqueue(buf);

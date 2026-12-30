@@ -27,7 +27,7 @@ public:
     DownloadTaskHandle_t AddTask(std::u8string_view url, FCharBuffer& contentBuf) override;
     DownloadTaskHandle_t AddTask(std::u8string_view url, std::u8string_view path) override;
     void LoadDiskTask(std::u8string_view) override;
-    void RemoveTask(DownloadTaskHandle_t) override;
+    void CancelTask(DownloadTaskHandle_t) override;
     bool RegisterDownloadProgressDelegate(DownloadTaskHandle_t, FDownloadProgressDelegate) override;
     bool RegisterDownloadFinishedDelegate(DownloadTaskHandle_t, FDownloadFinishedDelegate) override;
     bool RegisterGetFileInfoDelegate(DownloadTaskHandle_t, FGetFileInfoDelegate) override;
