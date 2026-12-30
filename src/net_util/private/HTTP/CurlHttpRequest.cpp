@@ -68,7 +68,7 @@ std::vector<std::string> FCurlHttpRequest::GetAllHeaders()const
 
 std::string_view FCurlHttpRequest::GetContentType()const
 {
-    return GetHeader("Content-Type");
+    return GetHeader("content-type");
 }
 
 
@@ -346,6 +346,7 @@ void FCurlHttpRequest::Clear()
     LastServerRespondTime = {};
     bEnableRespContent = true;
     bCompleted = false;
+    bCancelRequested.store(false, std::memory_order_relaxed);
     bNeedURLEncode = false;
 
     HttpRequestCompleteDelegate = nullptr;
@@ -370,7 +371,11 @@ HttpThreadRespContentReceiveDelegateType& FCurlHttpRequest::OnHttpThreadRespCont
 
 void FCurlHttpRequest::CancelRequest()
 {
-    OnProcessRequestComplete() = nullptr;
+    // Any thread: only flags the request. The Io thread aborts it (removes the easy handle
+    // from the multi handle, or the curl callbacks return 0) and the completion delegate is
+    // delivered on the main thread through the normal FinishedRequests -> FinishRequest path
+    // with res == false.
+    bCancelRequested.store(true, std::memory_order_release);
 }
 
 EHttpRequestStatus FCurlHttpRequest::GetStatus()

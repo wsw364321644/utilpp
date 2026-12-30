@@ -7,6 +7,7 @@
 #include <LoggerHelper.h>
 #include <string>
 #include <regex>
+#include <cassert>
 constexpr char CURL_HTTP_MANAGER_NAME[] = "Curl";
 
 volatile static TNamedClassAutoRegister_t<FCurlHttpManager> NamedClassAutoRegister(CURL_HTTP_MANAGER_NAME);
@@ -118,6 +119,22 @@ void FCurlHttpManager::Tick(float delSec)
 void FCurlHttpManager::TickNetwork(float delSec)
 {
     HttpThreadAddTask();
+    // CancelRequest() (any thread) only sets bCancelRequested; the curl multi handle is owned
+    // by this thread, so remove flagged easy handles here and deliver them as aborted.
+    for (auto it = HandlesToRequests.begin(); it != HandlesToRequests.end(); ) {
+        auto& creq = it->second;
+        if (creq->bCancelRequested.load(std::memory_order_acquire)) {
+            curl_multi_remove_handle(MultiHandle, creq->EasyHandle);
+            creq->CurlAddToMultiResult = CURLM_OK;
+            creq->bCompleted = true;
+            creq->CurlCompletionResult = CURLE_ABORTED_BY_CALLBACK;
+            FinishedRequests.enqueue(creq);
+            it = HandlesToRequests.erase(it);
+        }
+        else {
+            ++it;
+        }
+    }
     auto RunningThreadedRequestsNum = HandlesToRequests.size();
     if (RunningThreadedRequestsNum > 0)
     {
@@ -166,6 +183,9 @@ void FCurlHttpManager::TickNetwork(float delSec)
 
 size_t FCurlHttpManager::UploadCallback(void* Ptr, size_t SizeInBlocks, size_t BlockSizeInBytes, FCurlHttpRequest* creq)
 {
+    if (creq->bCancelRequested.load(std::memory_order_relaxed)) {
+        return 0;   // abort the transfer
+    }
     creq->LastServerRespondTime = std::chrono::steady_clock::now();
 
     size_t SizeToSend = creq->Content.Size() - creq->BytesSent;
@@ -189,6 +209,9 @@ size_t FCurlHttpManager::UploadCallback(void* Ptr, size_t SizeInBlocks, size_t B
 
 size_t FCurlHttpManager::ReceiveResponseHeaderCallback(void* Ptr, size_t SizeInBlocks, size_t BlockSizeInBytes, FCurlHttpRequest* creq)
 {
+    if (creq->bCancelRequested.load(std::memory_order_relaxed)) {
+        return 0;   // abort the transfer
+    }
     auto cresp = creq->Response;
     if (cresp.get())
     {
@@ -259,6 +282,9 @@ size_t FCurlHttpManager::ReceiveResponseHeaderCallback(void* Ptr, size_t SizeInB
 
 size_t FCurlHttpManager::ReceiveResponseBodyCallback(void* Ptr, size_t SizeInBlocks, size_t BlockSizeInBytes, FCurlHttpRequest* creq)
 {
+    if (creq->bCancelRequested.load(std::memory_order_relaxed)) {
+        return 0;   // abort the transfer
+    }
     auto Response = creq->Response;
 
     if (!Response.get())
@@ -351,6 +377,16 @@ void FCurlHttpManager::HttpThreadAddTask()
         if (AddResult != CURLM_OK)
         {
             SIMPLELOG_LOGGER_WARN(nullptr, "Failed to add easy handle {} to multi handle with code {}", out->EasyHandle, (int)AddResult);
+            // Not retryable: BAD_HANDLE means the multi handle was never created, BAD_EASY_HANDLE
+            // means this easy handle is already owned by a multi handle (ownership bug - each one
+            // is added once and removed before reuse), OUT_OF_MEMORY / INTERNAL_ERROR are
+            // process-level. No transfer can resume from here, so it is a hard error.
+            assert((!MultiHandle || !out->EasyHandle) && "curl_multi_add_handle failed on valid handles");
+            // Still deliver a completion: every waiter (FDownloader::CancelTask quiescence, the
+            // request/chunk shared_ptr cycle) depends on the request always finishing.
+            out->bCompleted = true;
+            out->CurlCompletionResult = CURLE_FAILED_INIT;
+            FinishedRequests.enqueue(out);
         }
         else {
             HandlesToRequests[out->EasyHandle] = out;
@@ -461,9 +497,9 @@ bool FCurlHttpManager::SetupRequest(CurlHttpRequestPtr creq)
             curl_easy_setopt(creq->EasyHandle, CURLOPT_POSTFIELDS, creq->Content.Data());
             curl_easy_setopt(creq->EasyHandle, CURLOPT_POSTFIELDSIZE, creq->Content.Size());
             // content-length should be present https://www.rfc-editor.org/rfc/rfc9110.html#name-content-length
-            if (creq->GetHeader("Content-Length").empty())
+            if (creq->GetHeader("content-length").empty())
             {
-                creq->SetHeader("Content-Length", std::to_string(creq->Content.Size()));
+                creq->SetHeader("content-length", std::to_string(creq->Content.Size()));
             }
         }
     }
@@ -509,22 +545,22 @@ bool FCurlHttpManager::SetupRequest(CurlHttpRequestPtr creq)
     curl_easy_setopt(creq->EasyHandle, CURLOPT_WRITEFUNCTION, FCurlHttpManager::StaticReceiveResponseBodyCallback);
 
     // set up headers
-    if (creq->GetHeader("User-Agent").empty())
+    if (creq->GetHeader("user-agent").empty())
     {
-        creq->SetHeader("User-Agent", GetDefaultUserAgent());
+        creq->SetHeader("user-agent", GetDefaultUserAgent());
     }
 
     // Add "Pragma: no-cache" to mimic WinInet behavior
-    if (creq->GetHeader("Pragma").empty())
+    if (creq->GetHeader("pragma").empty())
     {
-        creq->SetHeader("Pragma", "no-cache");
+        creq->SetHeader("pragma", "no-cache");
     }
 
     // Remove "Expect: 100-continue" since this is supposed to cause problematic behavior on Amazon ELB (and WinInet doesn't send that either)
     // (also see http://www.iandennismiller.com/posts/curl-http1-1-100-continue-and-multipartform-data-post.html , http://the-stickman.com/web-development/php-and-curl-disabling-100-continue-header/ )
-    if (creq->GetHeader("Expect").empty())
+    if (creq->GetHeader("expect").empty())
     {
-        creq->SetHeader("Expect", "");
+        creq->SetHeader("expect", "");
     }
 
     std::vector<std::string> AllHeaders = creq->GetAllHeaders();
@@ -730,10 +766,15 @@ void FCurlHttpManager::FinishRequest(CurlHttpRequestPtr creq)
         case CURLE_COULDNT_RESOLVE_PROXY:
         case CURLE_COULDNT_RESOLVE_HOST:
             // report these as connection errors (safe to retry)
-            creq->CompletionStatus = EHttpRequestStatus::Failed_ConnectionError;
+            creq->CompletionStatus = EHttpRequestStatus::NetError;
             break;
         default:
             creq->CompletionStatus = EHttpRequestStatus::Failed;
+        }
+        if (creq->bCancelRequested.load(std::memory_order_relaxed)) {
+            // CancelRequest() aborted the transfer: report it as a user cancellation so the
+            // caller does not store a server/connection error for it.
+            creq->CompletionStatus = EHttpRequestStatus::Cancelled;
         }
         // No response since connection failed
         Response = NULL;

@@ -5,6 +5,7 @@
 #include <std_ext.h>
 
 #include <curl/curl.h>
+#include <atomic>
 #include <unordered_set>
 #include <unordered_map>
 #include <chrono>
@@ -81,6 +82,9 @@ private:
     CURLMcode CurlAddToMultiResult;
     CURLcode CurlCompletionResult;
     bool bCompleted{ false };
+    // Set by CancelRequest() (any thread). Polled by the Io thread (TickNetwork/HttpThreadAddTask)
+    // and by the curl data/header/upload callbacks, which return 0 to abort the transfer.
+    std::atomic_bool bCancelRequested{ false };
 
     bool bEnableRespContent{ true };
     std::list<std::pair<uint64_t, uint64_t>> Ranges;

@@ -20,8 +20,11 @@ enum EHttpRequestStatus
     NotStarted,
     Processing,
     Failed,
-    Failed_ConnectionError,
-    Succeeded
+    NetError,
+    Succeeded,
+    // Aborted by CancelRequest() (user cancel). Reported instead of Failed so callers do not
+    // mistake a cancellation for a network/server error.
+    Cancelled
 };
 
 typedef struct MimePart {
