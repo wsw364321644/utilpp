@@ -981,7 +981,7 @@ void FDownloader::Tick(float delSec)
                 if (pfile->GetFileInfoDelegate) {
                     pfile->GetFileInfoDelegate(handle, GetTaskInfo(pfile));
                 }
-                if (pfile->Status != EFileTaskStatus::Idle) {
+                if (pfile->Status != EFileTaskStatus::Init) {
                     return;
                 }
 
